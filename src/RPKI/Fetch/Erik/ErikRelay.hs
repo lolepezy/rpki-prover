@@ -400,7 +400,7 @@ fetchErik
                 (mft, ms) <- timedMS $ vFocusOn LocationFocus manifestUri $ do
                     bytes <- downloadObject manifestUri hash size
                     parseAndPrevalidate MFT bytes Nothing >>= \case
-                        (Right (MftRO mft), lifecycle) -> mft <$ prepareForStorage spill hash lifecycle
+                        (Right (MftRO mft), lifecycle) -> mft <$ prepareForStorage spill hash bytes.raw lifecycle
                         (Right _, _) -> appError $ ErikE $ UnknownErikProblem
                                             [i|Manifest #{U.hashAsBase64Url hash} parsed as something else.|]
                         (Left e, _)  -> appError e
@@ -417,7 +417,7 @@ fetchErik
                         Just type_ -> do
                             bytes          <- downloadObject childUri hash maxChildSize
                             (_, lifecycle) <- parseAndPrevalidate type_ bytes Nothing
-                            prepareForStorage spill hash lifecycle
+                            prepareForStorage spill hash bytes.raw lifecycle
 
             -- | Which of these manifest entries are not in the store yet, in one
             -- query for the whole manifest (or for a whole partition's worth of
@@ -442,14 +442,15 @@ fetchErik
     {- Reduce a parsed object to the rows it will be stored as, and append them
        to the spill file for 'storePreparedObjects'.
     -}
-    prepareForStorage :: ValidatorIO es' => MVar Handle -> Hash -> RpkiObjectLifecycle -> Eff es' ()
-    prepareForStorage spill hash lifecycle = do
+    prepareForStorage :: ValidatorIO es' => MVar Handle -> Hash -> BS.ByteString -> RpkiObjectLifecycle -> Eff es' ()
+    prepareForStorage spill hash bytes lifecycle = do
         case lifecycle of
             OriginalRO _ vs _ _ -> do
                 logError logger [i|Object #{U.hashAsBase64Url hash} failed parse/prevalidation.|]
                 embedState vs
             WellStructuredRO _ -> pure ()
-        let !record = serialise_ $ DB.prepareObject $ toStorableObject $ Compressed lifecycle
+        let !record = serialise_ $ DB.prepareObject (toStorableObject $ Compressed lifecycle) 
+                                                    (Just $ Size $ fromIntegral $ BS.length bytes)
         liftIO $ withMVar spill $ \h -> do
             BS.hPut h $ encodeLength $ BS.length record
             BS.hPut h record

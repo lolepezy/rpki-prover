@@ -23,6 +23,9 @@ import           Data.Hourglass                    (Seconds(..))
 import           Data.IORef
 
 import           Database.SQLite.Simple            (Only(..))
+import           Data.ASN1.Encoding                (decodeASN1')
+import           Data.ASN1.BinaryEncoding          (DER(..))
+import qualified Data.ASN1.Types                   as ASN1
 
 import           Test.Tasty
 import qualified Test.Tasty.HUnit                  as HU
@@ -86,6 +89,8 @@ objectStoreGroup = testGroup "Object storage test"
         shouldNotCountTaCertificatesAsMultiLocation
     , dbTestCase "Should keep CA and payload shortcut children in their own tables"
         shouldKeepShortcutChildrenInTheirTables
+    , dbTestCase "Should store the size, validity window and EE SIA of a manifest"
+        shouldStoreWhatCcrNeedsOfManifest
     ]
 
 erikStoreGroup :: TestTree
@@ -417,6 +422,44 @@ shouldNotCountTaCertificatesAsMultiLocation io = do
         (Set.singleton ordinaryKey) multi
 
 
+-- | What a CCR needs of a manifest is stored when the manifest is saved: the 
+-- size of its DER, its effective validity window and the value of the SIA 
+-- extension of its EE certificate.
+shouldStoreWhatCcrNeedsOfManifest :: IO DB -> HU.Assertion
+shouldStoreWhatCcrNeedsOfManifest io = do
+    db <- io
+    worldVersion <- instantToVersion . unNow <$> thisInstant
+    blob <- BS.readFile "test/data/afrinic_mft1.mft"
+    url <- either (HU.assertFailure . show) pure $ parseRpkiURL "rsync://host/afrinic_mft1.mft"
+    (parsed, _) <- runValidatorIO (newScopes "mft") $ readObject url (hashed blob)
+    (prevalidated, _) <- runValidatorIO (newScopes "mft") $ prevalidateObject =<< fromEither parsed
+    mft <- case prevalidated of
+                Right (MftRO m) -> pure m
+                other           -> HU.assertFailure $ "Not a manifest: " <> show other
+
+    -- The way a fetcher stores it, the size comes with the bytes
+    key <- rwTx db $ \tx -> 
+        DB.insertPreparedObject tx 
+            (DB.prepareLifecycle (WellStructuredRO (MftRO mft)) (Just $ Size $ fromIntegral $ BS.length blob)) 
+            worldVersion
+
+    rows <- roTx db $ \(Tx conn) ->
+        SQLite.query conn "SELECT size, not_before, not_after FROM objects WHERE object_key = ?" (Only key)
+    let ValidityPeriod notBefore notAfter = manifestValidityPeriod mft
+    HU.assertEqual "Size and validity window" 
+        [(BS.length blob, toNanoseconds notBefore, toNanoseconds notAfter)] rows
+
+    [Only sia] <- roTx db $ \(Tx conn) ->
+        SQLite.query conn "SELECT ee_sia FROM manifest_meta WHERE object_key = ?" (Only key)
+    case decodeASN1' DER <$> sia of
+        Just (Right [ ASN1.Start ASN1.Sequence, ASN1.Start ASN1.Sequence, 
+                      ASN1.OID [1,3,6,1,5,5,7,48,11], ASN1.Other ASN1.Context 6 uri, 
+                      ASN1.End ASN1.Sequence, ASN1.End ASN1.Sequence ]) ->
+            HU.assertBool "The signed object location is the manifest" (".mft" `BS.isSuffixOf` uri)
+        other -> 
+            HU.assertFailure $ "Not the SIA of a manifest EE certificate: " <> show other
+
+
 -- | CA certificates go to `mft_shortcut_ca_children` together with their 
 -- validity, everything else to `mft_shortcut_payload_children`. Reads bring 
 -- both back, deletes clear both, and deleting the object cascades into both.
@@ -630,7 +673,7 @@ shouldTellWhatAFetchStored io = do
     [v1, v2, v3, v4] <- newVersions 4
 
     let insert version lifecycle = rwTx db $ \tx ->
-            DB.insertPreparedObject tx (DB.prepareLifecycle lifecycle) version
+            DB.insertPreparedObject tx (DB.prepareLifecycle lifecycle Nothing) version
         storedBy version = roTx db $ \tx -> DB.storedByFetch tx version
         wellStructured = WellStructuredRO . toValidatedRpkiObject
         unparsed o = OriginalRO (ObjectOriginal $ unStorable $ toStorable o) mempty (getHash o) (getRpkiObjectType o)
