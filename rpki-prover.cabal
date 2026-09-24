@@ -162,6 +162,7 @@ common shared
     , wai
     , wai-extra
     , warp
+    , zlib
     , xeno
 
 library
@@ -173,6 +174,7 @@ library
       RPKI.AppState
       RPKI.AppTypes
       RPKI.CCR
+      RPKI.CCR.Build
       RPKI.CCR.Walk
       RPKI.Config
       RPKI.Cpu
