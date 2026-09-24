@@ -31,6 +31,7 @@ import RPKI.Metrics.ProcessSpec
 import RPKI.ParallelSpec
 import RPKI.Workflow.SharedSpec
 import RPKI.CCRSpec
+import RPKI.CCR.WalkSpec
 
 main :: IO ()
 main = defaultMain $ testGroup "All tests" [  
@@ -66,7 +67,8 @@ main = defaultMain $ testGroup "All tests" [
         erikSpillSpec,
         parallelSpec,
         revalidationOnExpirySpec,
-        ccrGroup
+        ccrGroup,
+        walkGroup
 
         -- erikSpec
     ]  

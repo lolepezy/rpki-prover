@@ -81,7 +81,9 @@ data Config = Config {
         logLevel                  :: LogLevel,
         metricsPrefix             :: Text,
         withValidityApi           :: Bool,
-        withGhcMetrics            :: Bool
+        withGhcMetrics            :: Bool,
+        -- | Produce a CCR (RPKI Canonical Cache Representation) after every validation
+        withCcr                   :: Bool
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -431,6 +433,7 @@ defaultConfig = Config {
     metricsPrefix = "rpki_prover_",
     withValidityApi = False,
     withGhcMetrics = False,
+    withCcr = False,
     ..
 }
   where
