@@ -610,6 +610,7 @@ checkPreconditions cliOptions@CLIOptions {..} = do
     checkRsyncInPath clientPath
     checkRtrExpireInterval cliOptions
     checkRtrTlsOptions cliOptions
+    checkCcrOptions cliOptions
 
 -- | https://www.rfc-editor.org/rfc/rfc8210#section-6: at most 172800 and  
 -- larger than both the Refresh Interval (3600) and the Retry Interval (600).
@@ -635,6 +636,14 @@ checkRtrTlsOptions CLIOptions {..} =
             when (not (null rtrTlsAddresses) || isJust rtrTlsCert || isJust rtrTlsKey) $
                 appError $ InitE $ InconsistentOptions
                     [i|`--rtr-tls-address`, `--rtr-tls-cert` and `--rtr-tls-key` need `--rtr-tls-port` to be set|]
+
+-- | A CCR is made from the manifest shortcuts, and only incremental validation keeps them.
+checkCcrOptions :: ValidatorIO es => CLIOptions -> Eff es ()
+checkCcrOptions CLIOptions {..} = 
+    when (withCcr && noIncrementalValidation) $ 
+        appError $ InitE $ InconsistentOptions $ 
+            "`--with-ccr` and `--no-incremental-validation` can't be used together: " <> 
+            "a CCR is made from the manifest shortcuts that only incremental validation keeps"
 
 deriveProverRunMode :: ValidatorIO es => CLIOptions -> Eff es ProverRunMode
 deriveProverRunMode CLIOptions {..} = 
@@ -759,6 +768,7 @@ data CLIOptions = CLIOptions {
         showHiddenConfig         :: Bool,
         withValidityApi          :: Bool,
         withGhcMetrics           :: Bool,
+        withCcr                  :: Bool,
         printConfig              :: Bool
     }
     deriving stock (Show, Generic)
@@ -1078,6 +1088,11 @@ cliOptionsParser = CLIOptions
             <> help ("Register GHC runtime system metrics (memory, GC, etc.) in Prometheus "
                   <> "(default: false)."))
     <*> switch
+            (  long "with-ccr"
+            <> help ("Produce an RPKI Canonical Cache Representation (CCR, draft-ietf-sidrops-rpki-ccr) "
+                  <> "after every validation and serve it at /api/ccr and /api/ccr.gz (default: false). "
+                  <> "Requires incremental validation."))
+    <*> switch
             (  long "print-config"
             <> help "Print the effective configuration derived from CLI options and exit.")
   where
@@ -1164,6 +1179,7 @@ applyCliToConfig baseConfig CLIOptions{..} apiSecured =
         & #localExceptions .~ apiSecured localExceptions
         & #withValidityApi .~ withValidityApi
         & #withGhcMetrics .~ withGhcMetrics
+        & #withCcr .~ withCcr
         & maybeSet #metricsPrefix (convert <$> metricsPrefix)
         & maybeSet (#systemConfig . #rsyncWorkerLimits . #memoryMb) maxRsyncFetchMemory
         & maybeSet (#systemConfig . #rrdpWorkerLimits . #memoryMb) maxRrdpFetchMemory
