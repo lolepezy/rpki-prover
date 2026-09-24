@@ -68,7 +68,6 @@ import           RPKI.Validation.TopDown.Shortcuts
                 , MftShortcutOp
                 , ShortcutWrites (..)
                 , makeChildWithIssues
-                , manifestValidityPeriod
                 , planManifests
                 , revokedShortcutChildren
                 , shortcutWrites

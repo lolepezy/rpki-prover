@@ -95,16 +95,6 @@ makeMftShortcut key
         }            
     in MftShortcut { .. }
 
--- | The period in which a manifest can be used: its EE certificate has to be
--- valid and the manifest itself has to be current, i.e. between thisUpdate and
--- nextUpdate (https://www.rfc-editor.org/rfc/rfc9286.html#section-6.3).
--- `getValidityPeriod` of a manifest is only the EE certificate's.
-manifestValidityPeriod :: WellStructuredMft -> ValidityPeriod
-manifestValidityPeriod mft =
-    let ValidityPeriod eeNotBefore eeNotAfter = getValidityPeriod mft
-        Manifest { thisTime, nextTime } = mft.content
-    in ValidityPeriod (max eeNotBefore thisTime) (min eeNotAfter nextTime)
-
 makeChildWithIssues :: ObjectKey -> Text -> Maybe CaChildValidity -> MftEntry
 makeChildWithIssues childKey fileName caCert =
     MftEntry { child = TroubledChild childKey, .. }
