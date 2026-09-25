@@ -32,7 +32,6 @@ import           RPKI.AppTypes
 import           RPKI.CCR
 import           RPKI.Config
 import           RPKI.Domain
-import           RPKI.Domain.Vrps                 (vrpsToList)
 import           RPKI.Logging
 import           RPKI.RTR.Types                   (RtrPayloads(..))
 import           RPKI.Store.Database              (roTxT)
@@ -93,7 +92,7 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
                     manifests    = concatMap (^. #manifests) taStates,
                     -- Not `uniqueVrps`: it's in the order of RTR and it's lazy, 
                     -- the encoder sorts and de-duplicates anyway
-                    vrps         = vrpsToList $ allTAs vrps,
+                    vrps         = allTAs vrps,
                     aspas        = Set.toList aspas,
                     trustAnchors = mapMaybe (^. #trustAnchor) taStates,
                     routerKeys   = concatMap routerKeysOf $ Set.toList bgpSec
