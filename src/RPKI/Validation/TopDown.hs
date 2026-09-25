@@ -179,7 +179,9 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
         else pure $ Map.map fst results
   where
     walkShortcutsOf taName (result, walkable)
-        -- A TA interrupted by a timeout or a limit keeps what its last walk found
+        -- A TA interrupted by a timeout or a limit, or one with CAs that data 
+        -- may still come for (`pendingCas`), keeps what its last walk found. 
+        -- A CCR of an incomplete tree would look as if a part of it had vanished.
         | not walkable = pure result
         | otherwise    = do
             (z, elapsed) <- timedMS $ roTxT database $ \tx -> 
@@ -233,7 +235,7 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
                     Just r  -> do 
                         result <- either IOExc.throwIO pure r
                         limited <- readTVarIO $ topDownContext ^. #interruptedByLimit
-                        pure (result, limited == CanProceed)
+                        pure (result, limited == CanProceed && getSum (result ^. #pendingCas) == 0)
                     Nothing -> (, False) <$> timedOut tal topDownContext
 
     timedOut tal topDownContext = do
