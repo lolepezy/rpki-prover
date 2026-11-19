@@ -235,6 +235,14 @@ toValidationMessage = \case
           [i|this occurrence. This CA is reachable by more than one path, so its objects |] <>
           [i|are validated along the path that reached it first.|]
 
+      KeyConfirmedUnderOtherParents (SKI ski) parents ->
+          [i|The key #{ski} of this certificate was confirmed under other parent(s) |] <>
+          [i|#{Text.intercalate ", " (map (\(AKI a) -> Text.pack (show a)) parents)} before, |] <>
+          [i|i.e. objects with payloads were valid |] <>
+          [i|under a certificate of the key from there. This certificate is not from any |] <>
+          [i|of them, so it was used for the key only after the rest of the TA, and the |] <>
+          [i|manifests of the key had already been validated through another certificate.|]
+
       NoMFT (AKI aki) -> 
           [i|No manifest found for AKI #{aki}.|]
 

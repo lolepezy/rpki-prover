@@ -12,6 +12,7 @@ module RPKI.Validation.TopDown (
     becomingValid,
     validateManifests,
     validateCa,
+    validateDeferredCas,
     refreshTaCertificate,
     TroubledChildLoadPath(..),
     resolveTroubledChildByKey,
@@ -169,8 +170,10 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
     validateAll shortcutQueue workerCaps = do 
         publicationPoints <- roTxT database DB.getPublicationPoints
         multiLocationKeys <- roTxT database DB.getMultiLocationShortcutChildren
+        confirmedCas      <- roTxT database DB.getConfirmedCas
         workPool <- newWorkPool
-        allTas <- newAllTasTopDownContext worldVersion publicationPoints shortcutQueue multiLocationKeys workPool
+        allTas <- newAllTasTopDownContext worldVersion publicationPoints shortcutQueue 
+                    multiLocationKeys confirmedCas workPool
         withWorkers workPool workerCaps (validateThem allTas)
             `IOExc.finally` 
             applyValidationSideEffects appContext allTas
@@ -308,9 +311,10 @@ validateFromTACert
   = do
     fromTryM
         (\e -> InternalE $ InternalError [i|Top-down validation failed with an exception: #{fmtEx e}|])
-        (validateCa appContext 
-            (topDownContext & #allTas . #publicationPoints .~ publicationPoints') 
-            (CaFull taCert))
+        (do 
+            let taContext = topDownContext & #allTas . #publicationPoints .~ publicationPoints'
+            validateCa appContext taContext (CaFull taCert)
+            validateDeferredCas appContext taContext)
   where
     publicationPoints' = 
         case filterPPAccess config initialRepos of 
@@ -468,7 +472,7 @@ validateCaNoFetch
                 ValidityPeriod {..} <- validateObjectValidityPeriod (c ^. #payload) now
                 rememberNotValidAfter topDownContext notAfter
                 oneMoreCert
-                validateChildrenOf $ toAKI $ getSKI c
+                validateChildrenOf $ getSKI c
         CaShort c -> 
             vFocusOn ObjectFocus (c ^. #key) $ do            
                 increment $ topDownCounters.shortcutCa 
@@ -477,19 +481,75 @@ validateCaNoFetch
                 ValidityPeriod {..} <- validateObjectValidityPeriod c now
                 rememberNotValidAfter topDownContext notAfter
                 oneMoreCert
-                validateChildrenOf $ toAKI (c ^. #ski)
+                validateChildrenOf (c ^. #ski)
   where
-    -- Allow validating manifest only once per KI
-    validateChildrenOf aki = 
-        join $ liftIO $ atomically $ do
-            visited <- readTVar visitedAkis
-            if aki `Set.member` visited
-                then pure $ do
-                    increment topDownCounters.repeatedAki
-                    vWarn $ MftAlreadyValidated aki
-                else do
-                    writeTVar visitedAkis $! Set.insert aki visited
-                    pure $ validateManifests appContext topDownContext ca aki
+    -- A key that was confirmed under other parents, and not under the parent
+    -- of this CA, is validated under this CA after the rest of the TA, if no
+    -- certificate of the key from these parents gets to it until then.
+    validateChildrenOf ski = 
+        case confirmedUnderOthers ski of 
+            [] -> validateKeyOf appContext topDownContext ca ski $ 
+                    vWarn $ MftAlreadyValidated $ toAKI ski
+            confirmedUnder -> do 
+                increment topDownCounters.deferredCa
+                scopes <- askScopes
+                liftIO $ atomically $ modifyTVar' deferredCas 
+                    (DeferredCa { context = topDownContext, .. } :)
+
+    confirmedUnderOthers ski = 
+        case caPath of 
+            -- The TA is not under anything
+            []         -> []
+            parent : _ -> 
+                case Map.lookup ski confirmedCas of 
+                    Just parents | toAKI parent.ski `Map.notMember` parents -> Map.keys parents
+                    _                                                       -> []
+
+
+-- | Validate the manifests of the key of the CA, it's done once per key in a TA. 
+-- The first certificate of the key that gets here is the one that the children
+-- of the key are validated under, for the other ones there's `alreadyValidated`.
+validateKeyOf :: (ValidatorIO es, Concurrent :> es) => 
+                AppContext -> TopDownContext -> Ca -> SKI -> Eff es () -> Eff es ()
+validateKeyOf
+    appContext
+    topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. }
+    ca ski alreadyValidated = do
+    let aki = toAKI ski
+    first <- liftIO $ atomically $ do
+        visited <- readTVar visitedAkis
+        let first = aki `Set.notMember` visited
+        when first $ writeTVar visitedAkis $! Set.insert aki visited
+        pure first
+    if first 
+        then do 
+            confirmed <- liftIO $ newIORef False
+            let pathCa = PathCa { parentKey = (.ski) <$> listToMaybe caPath, .. }
+            validateManifests appContext (topDownContext & #caPath %~ (pathCa :)) ca aki
+        else do
+            increment topDownCounters.repeatedAki
+            alreadyValidated
+
+
+-- | Validate the keys of the CAs that were put off, now that the rest of the TA 
+-- is validated. A key that no certificate from where it was confirmed got to 
+-- is validated under the first of them that gets to it now. CAs under them can 
+-- be put off as well, so it goes on until there are none.
+validateDeferredCas :: (ValidatorIO es, Concurrent :> es) => 
+                        AppContext -> TopDownContext -> Eff es ()
+validateDeferredCas
+    appContext
+    topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. } = do
+    deferred <- liftIO $ atomically $ swapTVar deferredCas []
+    -- Once a limit is reached nothing else of the TA is validated
+    limited <- liftIO $ readTVarIO interruptedByLimit
+    unless (null deferred || limited /= CanProceed) $ do
+        states <- forInPool workPool 1 (const True) (reverse deferred) $ \DeferredCa {..} -> 
+            fmap snd $ runValidator scopes $ 
+                validateKeyOf appContext context ca ski $ 
+                    vWarn $ KeyConfirmedUnderOtherParents ski confirmedUnder
+        mapM_ embedState states
+        validateDeferredCas appContext topDownContext
 
 
 -- Validate the manifest of the CA with its children, the way `planManifests` says.

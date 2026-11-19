@@ -23,6 +23,7 @@ import RPKI.SLURM.SlurmSpec
 import RPKI.Store.StorableSpec
 import RPKI.Validation.BottomUpSpec
 import RPKI.Validation.TopDownSpec
+import RPKI.Validation.ConfirmedCaSpec
 import RPKI.Workflow.RevalidationSpec
 import RPKI.Fetch.ErikSpec
 import RPKI.WorkerSpec
@@ -54,6 +55,7 @@ main = defaultMain $ testGroup "All tests" [
         loggingSpec,
         workflowSpec,
         topDownRegressionGroup,
+        confirmedCaGroup,
         bottomUpGroup,
         revalidationSpec,
         storableEncodingSpec,

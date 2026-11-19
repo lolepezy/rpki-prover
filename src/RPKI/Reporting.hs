@@ -82,6 +82,7 @@ data ValidationError =  SPKIMismatch SPKI SPKI |
                         ObjectHasMultipleLocations [RpkiURL] |
                         NoMFT AKI |
                         MftAlreadyValidated AKI |
+                        KeyConfirmedUnderOtherParents SKI [AKI] |
                         NoMFTButCachedMft AKI |
                         NoCRLOnMFT AKI |
                         MoreThanOneCRLOnMFT AKI [MftPair] |
@@ -330,7 +331,7 @@ newtype Validations = Validations (Map VScope (Set VIssue))
     deriving newtype Monoid    
 
 instance Semigroup Validations where
-    (Validations m1) <> (Validations m2) = Validations $ Map.unionWith (<>) m1 m2
+    Validations m1 <> Validations m2 = Validations $ Map.unionWith (<>) m1 m2
 
 
 data Focus = TAFocus Text 

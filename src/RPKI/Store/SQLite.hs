@@ -594,6 +594,17 @@ schemaDDL =
       |]
     -- Deleting an object cascades into this table by child_key
     , "CREATE INDEX IF NOT EXISTS idx_mft_shortcut_ca_children_child_key ON mft_shortcut_ca_children(child_key)"
+    -- The keys of CAs and the parents they were confirmed under, i.e. some
+    -- payload was valid under a certificate of the key from that parent,
+    -- with the last version it was so.
+    , [sql|
+        CREATE TABLE IF NOT EXISTS confirmed_cas (
+            ski           BLOB    NOT NULL,
+            aki           BLOB    NOT NULL,
+            world_version INTEGER NOT NULL,
+            PRIMARY KEY (ski, aki)
+        )
+      |]
     , [sql|
         CREATE TABLE IF NOT EXISTS trust_anchors (
             ta_name     TEXT    NOT NULL PRIMARY KEY,
@@ -667,7 +678,7 @@ dropDDL :: [Query]
 dropDDL = map (\t -> "DROP TABLE IF EXISTS " <> t)
     [ "object_urls", "certificates", "manifest_meta"
     , "mft_shortcut_payload_children", "mft_shortcut_ca_children", "mft_shortcut_children"
-    , "shortcuts", "mft_shortcut_meta"
+    , "shortcuts", "mft_shortcut_meta", "confirmed_cas"
     , "trust_anchors"
     , "objects", "urls"
     , "repositories"

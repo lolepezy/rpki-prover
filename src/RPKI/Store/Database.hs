@@ -35,6 +35,7 @@ module RPKI.Store.Database (
     saveMftShorcutMeta, insertMftShortcutChildren, deleteMftShortcutChildren,
     deleteMftShortcut, getBySKI, getBySKIUpTo, getTaCertByKey,
     markAsValidated,
+    getConfirmedCas, saveConfirmedCas,
     saveTA, getTA, getTAs, setActiveTAs,
     saveTaValidations, getTaValidations,
     versionsBackwards, previousVersion, getLatestVersion,
@@ -162,7 +163,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 70
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -862,6 +863,25 @@ markAsValidated :: MonadIO m
 markAsValidated tx allKeys worldVersion =
     liftIO $ void $ updateValidatedByVersionMap tx $ \m ->
         foldr (`Map.insert` worldVersion) m allKeys
+
+-- | The parents that the keys of CAs were confirmed under, with the last
+-- version it was so.
+getConfirmedCas :: MonadIO m => Tx mode -> m (Map.Map SKI (Map.Map AKI WorldVersion))
+getConfirmedCas (Tx conn) = liftIO $ do
+    rows <- query_ conn "SELECT ski, aki, world_version FROM confirmed_cas"
+    pure $! Map.fromListWith (<>)
+        [ (ski, Map.singleton aki version) | (ski, aki, version) <- rows ]
+
+-- | Remember that the keys were confirmed under the parents in this version,
+-- and forget what wasn't confirmed since the given version.
+saveConfirmedCas :: MonadIO m => Tx 'RW -> WorldVersion -> [T2 SKI AKI] -> WorldVersion -> m ()
+saveConfirmedCas (Tx conn) worldVersion confirmed notConfirmedSince = liftIO $ do
+    executeMany conn
+        "INSERT OR REPLACE INTO confirmed_cas(ski, aki, world_version) VALUES (?, ?, ?)"
+        [ (ski, aki, worldVersion) | T2 ski aki <- confirmed ]
+    execute conn
+        "DELETE FROM confirmed_cas WHERE world_version < ?"
+        (Only notConfirmedSince)
 
 -- ---------------------------------------------------------------------------
 -- TA functions

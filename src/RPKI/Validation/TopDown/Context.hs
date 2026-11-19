@@ -16,7 +16,10 @@ import           Barbies
 import           GHC.Generics
 
 import           Data.Foldable
+import           Data.Hourglass                   (Seconds (..))
 import           Data.IORef
+import           Data.Map.Strict                  (Map)
+import qualified Data.Map.Strict                  as Map
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Set                         (Set)
@@ -76,7 +79,55 @@ data TopDownContext = TopDownContext {
         snapshotCandidates      :: TVar (MonoidalMap RrdpURL (Set Text)),
         -- | CAs that nothing has been fetched for, with publication points
         -- that haven't been tried yet, i.e. there may be data coming for them
-        pendingCas              :: TVar Int
+        pendingCas              :: TVar Int,
+        -- | The CAs from the one being validated up to the TA, see `confirmPath`
+        caPath                  :: [PathCa],
+        -- | The CAs that validation of the keys of is put off until the rest 
+        -- of the TA is validated, see `validateDeferredCas`
+        deferredCas             :: TVar [DeferredCa]
+    }
+    deriving stock (Generic)
+
+{- 
+    Anyone can issue a certificate with the key of any CA, with their own 
+    resources. Manifests and everything else under a key are found by the key, 
+    and they are validated under one certificate of the key, whichever gets to 
+    the key first. Under a certificate without their resources the payloads of
+    the CA would be invalid.
+
+    So the parents that keys of CAs were under when their payloads were valid 
+    are remembered, i.e. the CAs are confirmed under these parents. A certificate 
+    of a key from another parent is used for the key after the rest of the TA, 
+    if no certificate of the key from these parents got to it. A new CA, or a 
+    CA under a new parent, is validated a bit later the first time, that's it.
+
+    It's nothing to go by without what earlier validations confirmed, e.g. 
+    with a new cache, then it's whichever certificate comes first.
+-}
+
+-- | What the keys of CAs were confirmed under in earlier validations: 
+-- the parent keys, with the last version they were confirmed in.
+type ConfirmedCas = Map SKI (Map AKI WorldVersion)
+
+-- | A CA on the path from the TA to the CA being validated, the one 
+-- that the key of the CA is being validated under.
+data PathCa = PathCa {
+        ski       :: SKI,
+        -- | There's none for the TA
+        parentKey :: Maybe SKI,
+        -- | There's a payload under the CA that is valid
+        confirmed :: IORef Bool
+    }
+    deriving stock (Generic)
+
+-- | A CA with the key that is confirmed under other parents, as it was when 
+-- validation of the key was put off.
+data DeferredCa = DeferredCa {
+        scopes         :: Scopes,
+        context        :: TopDownContext,
+        ca             :: Ca,
+        ski            :: SKI,
+        confirmedUnder :: [AKI]
     }
     deriving stock (Generic)
 
@@ -88,7 +139,10 @@ data AllTasTopDownContext = AllTasTopDownContext {
         shortcutQueue     :: ClosableQueue MftShortcutOp,
         topDownCounters   :: TopDownCounters IORef,
         multiLocationKeys :: Set ObjectKey,
-        workPool          :: WorkPool
+        workPool          :: WorkPool,
+        confirmedCas      :: ConfirmedCas,
+        -- | The keys of CAs and the parents they are confirmed under in this run
+        confirmedNow      :: TVar (Set (T2 SKI AKI))
     }
     deriving stock (Generic)
 
@@ -114,7 +168,9 @@ data TopDownCounters f = TopDownCounters {
         updateMftChildren   :: f Int,
         readOriginal :: f Int,
         readParsed   :: f Int,
-        repeatedAki  :: f Int
+        repeatedAki  :: f Int,
+        -- CAs with keys confirmed under other parents, put off till the rest of the TA
+        deferredCa   :: f Int
     }
     deriving stock (Generic)
     deriving (FunctorB, TraversableB, ApplicativeB, ConstraintsB)
@@ -152,6 +208,8 @@ newTopDownContext taName allTas =
             visitedAkis             <- newTVar mempty
             snapshotCandidates      <- newTVar mempty
             pendingCas              <- newTVar 0
+            deferredCas             <- newTVar []
+            let caPath = []
             pure $! TopDownContext {..}
 
 newAllTasTopDownContext :: MonadIO m =>
@@ -159,13 +217,15 @@ newAllTasTopDownContext :: MonadIO m =>
                         -> PublicationPoints 
                         -> ClosableQueue MftShortcutOp
                         -> Set ObjectKey
+                        -> ConfirmedCas
                         -> WorkPool
                         -> m AllTasTopDownContext
-newAllTasTopDownContext worldVersion publicationPoints shortcutQueue multiLocationKeys workPool = liftIO $ do 
+newAllTasTopDownContext worldVersion publicationPoints shortcutQueue multiLocationKeys confirmedCas workPool = liftIO $ do 
     let now = Now $ versionToInstant worldVersion
     topDownCounters <- newTopDownCounters
     atomically $ do        
         visitedKeys    <- newTVar mempty 
+        confirmedNow   <- newTVar mempty
         pure $! AllTasTopDownContext {..}
 
 newTopDownCounters :: IO (TopDownCounters IORef)
@@ -194,6 +254,7 @@ newTopDownCounters = do
     readOriginal <- newIORef 0   
     readParsed   <- newIORef 0             
     repeatedAki  <- newIORef 0
+    deferredCa   <- newIORef 0
    
     pure TopDownCounters {..}
 
@@ -233,6 +294,47 @@ markAsUsedByHash AppContext {..} topDownContext hash = do
     key <- roTxT database $ \tx -> DB.getKeyByHash tx hash
     for_ key $ markAsUsed topDownContext              
 
+-- | There's a valid payload under the CA, so the CA is confirmed under its 
+-- parent, and so is every CA above it. 
+--
+-- Payloads are valid under a certificate of the key only with the resources of 
+-- the CA. That a GBR is valid tells nothing, there are no resources in it.
+confirmPath :: MonadIO m => TopDownContext -> m ()
+confirmPath TopDownContext { allTas = AllTasTopDownContext {..}, .. } = 
+    liftIO $ go caPath
+  where
+    go [] = pure ()
+    go (PathCa {..} : above) = do
+        -- Once it's confirmed, so are the ones above it, which is the 
+        -- case for every payload but the first one
+        known <- readIORef confirmed
+        unless known $ do
+            wasKnown <- atomicModifyIORef' confirmed (True, )
+            unless wasKnown $ do
+                for_ parentKey $ \parent -> 
+                    atomically $ modifyTVar' confirmedNow $ Set.insert $ T2 ski (toAKI parent)
+                go above
+
+-- | How long the parent of a key is remembered after the key was confirmed 
+-- under it last time. It's nothing to do with how long CAs or their 
+-- certificates live, it's how long a CA can be without valid payloads 
+-- before another certificate of its key can be used before its own one.
+confirmationLifetime :: Seconds
+confirmationLifetime = Seconds $ 30 * 24 * 60 * 60
+
+-- | A key confirmed in every run is written down once in so long
+confirmationRefresh :: Seconds
+confirmationRefresh = Seconds $ 24 * 60 * 60
+
+-- | What is confirmed in this run and needs to be written down
+confirmationsToWrite :: AllTasTopDownContext -> Set (T2 SKI AKI) -> [T2 SKI AKI]
+confirmationsToWrite AllTasTopDownContext {..} confirmed = 
+    [ c | c@(T2 ski aki) <- Set.toList confirmed, not $ writtenRecently ski aki ]
+  where
+    writtenRecently ski aki = 
+        maybe False (>= refreshedSince) $ Map.lookup aki =<< Map.lookup ski confirmedCas
+    refreshedSince = instantToVersion $ momentAfter (unNow now) (negate confirmationRefresh)
+
 bumpCounterBy :: (MonadIO m, Num a) =>
                 s -> Getting (IORef a) s (IORef a) -> a -> m ()
 bumpCounterBy counters counterLens n = liftIO $     
@@ -270,19 +372,23 @@ acceptLeaf topDownContext source child = do
         FromShortcut -> pure ()
     case child of
         RoaChild r _ -> do
+            confirmPath topDownContext
             oneMoreRoa
             moreVrps $ Count $ fromIntegral $ length (roaV4 r.roaPayload) + length (roaV6 r.roaPayload)
             count (.originalRoa) (.shortcutRoa)
             keep #vrps $ T2 r.roaPayload r.key
         SplChild s _ -> do
+            confirmPath topDownContext
             oneMoreSpl
             count (.originalSpl) (.shortcutSpl)
             keep #spls s.splPayload
         AspaChild a _ -> do
+            confirmPath topDownContext
             oneMoreAspa
             count (.originalAspa) (.shortcutAspa)
             keep #aspas a.aspa
         BgpSecChild b _ -> do
+            confirmPath topDownContext
             oneMoreBgp
             keep #bgpCerts b.bgpSec
         GbrChild g _ -> do
@@ -328,14 +434,18 @@ applyValidationSideEffects :: (MonadIO m) =>
                               AppContext -> AllTasTopDownContext -> m ()
 applyValidationSideEffects
     appContext@AppContext {..}
-    AllTasTopDownContext {..} = liftIO $ do        
-    (visitedSize, elapsed) <- timedMS $ do
-        vks <- readTVarIO visitedKeys            
-        rwTxT database $ \tx -> DB.markAsValidated tx vks worldVersion        
-        pure $! Set.size vks
+    allTas@AllTasTopDownContext {..} = liftIO $ do        
+    ((visitedSize, confirmedSize), elapsed) <- timedMS $ do
+        vks       <- readTVarIO visitedKeys            
+        confirmed <- readTVarIO confirmedNow
+        let forgetBefore = instantToVersion $ momentAfter (unNow now) (negate confirmationLifetime)
+        rwTxT database $ \tx -> do
+            DB.markAsValidated tx vks worldVersion        
+            DB.saveConfirmedCas tx worldVersion (confirmationsToWrite allTas confirmed) forgetBefore
+        pure (Set.size vks, Set.size confirmed)
     
     liftIO $ reportCounters appContext topDownCounters        
-    logDebug logger [i|Marked #{visitedSize} objects as used, took #{elapsed}ms.|]
+    logDebug logger [i|Marked #{visitedSize} objects as used, #{confirmedSize} CAs are confirmed, took #{elapsed}ms.|]
 
 -- This is to be able to print all counters as Int, not Identity Int
 newtype IdenticalShow a = IdenticalShow a

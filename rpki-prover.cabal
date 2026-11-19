@@ -362,6 +362,8 @@ test-suite rpki-prover-test
       RPKI.Store.StorableSpec
       RPKI.TestCommons
       RPKI.Validation.BottomUpSpec
+      RPKI.Validation.ConfirmedCaSpec
+      RPKI.Validation.Fixtures
       RPKI.Validation.TopDownSpec
       RPKI.WorkerSpec
       RPKI.Workflow.RevalidationSpec
