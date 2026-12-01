@@ -38,6 +38,11 @@
 #
 # Running the same binary as both builds shows what differs between runs
 # anyway, e.g. because of the order things happen in.
+#
+# BASE_DB_VERSION and NEW_DB_VERSION, if set, are the database versions that
+# the copies of the cache are given for the two builds. A build opens a cache
+# of another version empty, so it's how two builds are compared when one of
+# them only adds tables to the schema (they're created when it opens it).
 
 set -euo pipefail
 
@@ -102,6 +107,16 @@ dump('shortcuts.txt',
 EOF
 }
 
+set_db_version() {
+    python3 - "$1" "$2" <<'EOF'
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.execute("UPDATE metadata SET value = ? WHERE key = 'database-version'", (sys.argv[2],))
+c.commit()
+c.close()
+EOF
+}
+
 wipe_shortcuts() {
     python3 - "$1" <<'EOF'
 import sqlite3, sys
@@ -154,6 +169,11 @@ run_scenario() {
     mkdir -p "$root/cache" "$out"
     cp -r "$SOURCE_ROOT/tals" "$root/tals"
     cp "$SOURCE_DB" "$root/cache/rpki.sqlite"
+    local db_version
+    if [ "$build" = base ]; then db_version=${BASE_DB_VERSION:-}; else db_version=${NEW_DB_VERSION:-}; fi
+    if [ -n "$db_version" ]; then
+        set_db_version "$root/cache/rpki.sqlite" "$db_version"
+    fi
     if [ "$cold" = yes ]; then
         wipe_shortcuts "$root/cache/rpki.sqlite"
     fi
@@ -185,13 +205,13 @@ for scenario in "${SCENARIOS[@]}"; do
     run_scenario "$scenario" new  "$NEW_BIN"
 
     report="$WORK_DIR/out/$scenario/diff.txt"
-    if diff -r "$WORK_DIR/out/$scenario/base" "$WORK_DIR/out/$scenario/new" \
+    if diff -r "$WORK_DIR/out/$scenario/base" "$WORK_DIR/out/$scenario/new" -x buckets.txt \
             -x '*.log' > "$report"; then
         echo "  no differences"
     else
         different+=("$scenario")
         echo "  DIFFERENT, $(grep -c '^[<>]' "$report") lines, see $report:"
-        diff -rq "$WORK_DIR/out/$scenario/base" "$WORK_DIR/out/$scenario/new" -x '*.log' \
+        diff -rq "$WORK_DIR/out/$scenario/base" "$WORK_DIR/out/$scenario/new" -x '*.log' -x buckets.txt \
             | sed 's/^/    /' || true
     fi
 done

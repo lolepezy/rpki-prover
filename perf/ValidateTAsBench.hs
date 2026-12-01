@@ -32,6 +32,11 @@
 -- `--tas=ripe,arin` validates only these TAs, as a validation worker that
 -- got only them does.
 --
+-- After every run the buckets of its CAs are saved, the way a validation 
+-- worker saves them, and the rows that were written are printed. With
+-- `--save` the run is what a validation worker does, the version transaction 
+-- too (`runValidation`), and nothing is dumped.
+--
 -- `--max-depth=N`, `--max-tree-size=N` and `--max-repositories=N` set the
 -- limits of validation, as `--max-certificate-path-depth`, 
 -- `--max-total-tree-size` and `--max-ta-repositories` do for the program.
@@ -48,7 +53,8 @@ import           Control.Monad           (forM, forM_, unless, (<=<))
 import qualified Data.ByteString.Lazy     as LBS
 import           Data.Either              (rights)
 import           Data.Int                 (Int64)
-import           Data.Maybe               (listToMaybe)
+import           Data.Maybe               (fromMaybe, listToMaybe, mapMaybe)
+import           Data.Monoid              (Sum (..))
 import qualified Data.List                as List
 import           Data.Map.Strict          (Map)
 import qualified Data.Map.Strict          as Map
@@ -68,10 +74,11 @@ import           Debug.Trace             (traceMarkerIO)
 import           Text.Printf             (printf)
 
 import           RPKI.AppContext
-import           RPKI.AppState           (instantToVersion, newAppState)
+import           RPKI.AppState           (instantToVersion, newAppState, nextWorldVersion)
 import           RPKI.AppTypes           (Count (..), Size (..), WorldVersion)
 import           RPKI.Config
 import           RPKI.Domain             (Roas (..), TaName (..), URI (..), ValidationRFC (..))
+import           RPKI.Reporting          (ValidationState)
 import           RPKI.Domain.Vrps        (estimateVrpCountRoas)
 import           RPKI.Logging
 import           RPKI.Meta.UniqueId      (thisExecutableVersion)
@@ -84,6 +91,8 @@ import           RPKI.TAL                (TAL, getTaName, parseTAL)
 import           RPKI.Time               (Instant (..), thisInstant, unNow, TimeMs (..))
 import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
+import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..))
+import           RPKI.Workflow           (runValidation)
 
 
 -- | Placeholder bench root; replace with the root directory of a real,
@@ -100,7 +109,7 @@ defaultRepeats = 3
 main :: IO ()
 main = do
     (flags, args) <- List.partition ("--" `List.isPrefixOf`) <$> getArgs
-    let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug"]
+    let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug", "--save"]
                    || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--tas=", "--max-depth=", "--max-tree-size=", "--max-repositories="]
     -- A mistyped flag would quietly compare the wrong things
     case filter (not . knownFlag) flags of
@@ -182,7 +191,9 @@ main = do
 
         forM_ [1 .. repeats] $ \i -> do
             let dumpTo d = if repeats == 1 then d else d </> show i
-            runIteration i appContext fixedNow (dumpTo <$> dumpDir) tals
+            if hasFlag "--save"
+                then saveIteration i appContext fixedNow tals
+                else runIteration i appContext fixedNow (dumpTo <$> dumpDir) tals
   where
     readMaybe s = case reads s of
         [(n, "")] -> Just n
@@ -210,44 +221,24 @@ ensureTals logger talDir =
 
 
 runIteration :: Int -> AppContext -> Maybe Instant -> Maybe FilePath -> [TAL] -> IO ()
-runIteration i appContext fixedNow dumpDir tals = do
+runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
     now <- maybe (unNow <$> thisInstant) pure fixedNow
     let worldVersion = instantToVersion now
 
-    statsEnabled <- getRTSStatsEnabled
-    statsBefore  <- if statsEnabled then Just <$> getRTSStats else pure Nothing
+    bases   <- DB.roTxT database $ \tx -> DB.getCurrentBucketHashes tx (map getTaName tals)
+    results <- timedRound i $ validateMultipleTAs appContext worldVersion tals
 
-    -- Markers bracket the run in the eventlog (`+RTS -l`)
-    traceMarkerIO "validation start"
-    cpu0  <- getCPUTime
+    -- Saved as a version after the last one that saved them, so that rounds 
+    -- of the same moment can be saved too
+    let saveVersion = nextWorldVersion (maximum $ Nothing : map (^. #headVersion) (Map.elems bases)) now
     wall0 <- getMonotonicTimeNSec
-    results <- validateMultipleTAs appContext worldVersion tals
+    let writes = DB.prepareBucketWrites bases $ Map.mapMaybe (^. #buckets) results
+    saved <- DB.rwTxT database $ \tx -> DB.saveBuckets tx saveVersion writes
     wall1 <- getMonotonicTimeNSec
-    cpu1  <- getCPUTime
-    traceMarkerIO "validation end"
-
-    caps <- getNumCapabilities
-    let wallSec = fromIntegral (wall1 - wall0) / 1e9 :: Double
-        cpuSec  = fromIntegral (cpu1 - cpu0) / 1e12 :: Double
-        util    = if wallSec == 0 then 0 else cpuSec / wallSec
-
-    printf "[run %d] wall=%.3fs cpu=%.3fs utilisation=%.0f%% (of %d cores = %.0f%% max)\n"
-        i wallSec cpuSec (util * 100) caps (fromIntegral caps * 100 :: Double)
-
-    case statsBefore of
-        Just before -> do
-            after <- getRTSStats
-            let bytesToMb n = fromIntegral n / (1024 * 1024) :: Double
-                allocatedThisRun  = allocated_bytes after - allocated_bytes before
-                gcCpuThisRun      = gc_cpu_ns after - gc_cpu_ns before
-                mutatorCpuThisRun = mutator_cpu_ns after - mutator_cpu_ns before
-            printf "          gc_cpu=%.3fs mutator_cpu=%.3fs allocated_this_run=%.0fMB max_live=%.0fMB max_mem_in_use=%.0fMB (process peak so far)\n"
-                (fromIntegral gcCpuThisRun / 1e9 :: Double)
-                (fromIntegral mutatorCpuThisRun / 1e9 :: Double)
-                (bytesToMb allocatedThisRun)
-                (bytesToMb (max_live_bytes after))
-                (bytesToMb (max_mem_in_use_bytes after))
-        Nothing -> pure ()
+    printf "          buckets=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"
+        (sum [ length bs | Just bs <- map (^. #buckets) (Map.elems results) ])
+        (saved ^. #written) (saved ^. #closed) (show $ saved ^. #refused)
+        ((wall1 - wall0) `div` 1_000_000)
 
     let totalVrps = sum
             [ estimateVrpCountRoas roas
@@ -260,6 +251,14 @@ runIteration i appContext fixedNow dumpDir tals = do
         Validations problems = allValidations ^. #validations
 
     printf "          %d TAs validated, %d total VRPs\n" (Map.size results) totalVrps
+
+    -- R6: the publication points of the TAs are the ones of their buckets
+    let ppsOfBuckets = and
+            [ foldMap (^. #pps . #fetcheables) bs == r ^. #discoveredRepositories
+              && foldMap (^. #pps . #rsyncPublicationPoints) bs == r ^. #rsyncPublicationPoints
+              && Sum (sum $ map (^. #pps . #pendingCas) bs) == r ^. #pendingCas
+            | r <- Map.elems results, Just bs <- [r ^. #buckets] ]
+    printf "          publication points of the buckets are the TAs': %s\n" (show ppsOfBuckets)
 
     -- Validation works with the cache only, so the one time metric here is
     -- ValidationMetric.totalTimeMs, summed across TAs. TAs are validated
@@ -286,6 +285,57 @@ runIteration i appContext fixedNow dumpDir tals = do
     forM_ dumpDir $ \dir -> do
         dumpResults dir appContext worldVersion results
         printf "          dumped to %s\n" dir
+
+
+-- | A validation worker's run: validation, then saving the version
+saveIteration :: Int -> AppContext -> Maybe Instant -> [TAL] -> IO ()
+saveIteration i appContext@AppContext {..} fixedNow tals = do
+    now    <- maybe (unNow <$> thisInstant) pure fixedNow
+    latest <- DB.roTxT database DB.getLatestVersion
+    (vs, _) <- timedRound i $ 
+                runValidation appContext (nextWorldVersion latest now) tals (map getTaName tals)
+    let _ = vs :: ValidationState
+    pure ()
+
+
+-- | Run a round and print what it took
+timedRound :: Int -> IO a -> IO a
+timedRound i f = do 
+    statsEnabled <- getRTSStatsEnabled
+    statsBefore  <- if statsEnabled then Just <$> getRTSStats else pure Nothing
+
+    -- Markers bracket the run in the eventlog (`+RTS -l`)
+    traceMarkerIO "validation start"
+    cpu0  <- getCPUTime
+    wall0 <- getMonotonicTimeNSec
+    r <- f
+    wall1 <- getMonotonicTimeNSec
+    cpu1  <- getCPUTime
+    traceMarkerIO "validation end"
+
+    caps <- getNumCapabilities
+    let wallSec = fromIntegral (wall1 - wall0) / 1e9 :: Double
+        cpuSec  = fromIntegral (cpu1 - cpu0) / 1e12 :: Double
+        util    = if wallSec == 0 then 0 else cpuSec / wallSec
+
+    printf "[run %d] wall=%.3fs cpu=%.3fs utilisation=%.0f%% (of %d cores = %.0f%% max)\n"
+        i wallSec cpuSec (util * 100) caps (fromIntegral caps * 100 :: Double)
+
+    case statsBefore of
+        Just before -> do
+            after <- getRTSStats
+            let bytesToMb n = fromIntegral n / (1024 * 1024) :: Double
+                allocatedThisRun  = allocated_bytes after - allocated_bytes before
+                gcCpuThisRun      = gc_cpu_ns after - gc_cpu_ns before
+                mutatorCpuThisRun = mutator_cpu_ns after - mutator_cpu_ns before
+            printf "          gc_cpu=%.3fs mutator_cpu=%.3fs allocated_this_run=%.0fMB max_live=%.0fMB max_mem_in_use=%.0fMB (process peak so far)\n"
+                (fromIntegral gcCpuThisRun / 1e9 :: Double)
+                (fromIntegral mutatorCpuThisRun / 1e9 :: Double)
+                (bytesToMb allocatedThisRun)
+                (bytesToMb (max_live_bytes after))
+                (bytesToMb (max_mem_in_use_bytes after))
+        Nothing -> pure ()
+    pure r
 
 
 -- | Everything a validation produced, as sorted text with one item per line
@@ -323,6 +373,15 @@ dumpResults dir AppContext {..} worldVersion results = do
         [ line [ta, show url, show reasons]
         | (ta, r) <- tas
         , (url, reasons) <- MonoidalMap.toList $ r ^. #snapshotCandidates ]
+    -- Builds without buckets don't have it, perf/topdown-diff.sh leaves it out
+    writeLines "buckets.txt" $ List.sort
+        [ line [ta, show ski, show (b ^. #contentHash),
+                show $ estimateVrpCountRoas $ b ^. #payloads . #roas,
+                show $ sum $ map Set.size $ Map.elems issues,
+                show $ b ^. #entry . #parentSki]
+        | (ta, r) <- tas
+        , b@CaBucket { key = BucketKey { ski } } <- fromMaybe [] $ r ^. #buckets
+        , let Validations issues = b ^. #state . #validations ]
 
     -- The objects marked as used by this run, i.e. the ones the cleanup would
     -- keep. It only reads the map, writing it back unchanged.
