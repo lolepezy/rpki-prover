@@ -1427,7 +1427,7 @@ collectPayloads
             or [ True | (_, childData) <- filteredChildren,
                         TroubledChild {} <- [childOf childData] ]
 
-    vFocusOn ObjectFocus meta.key $ do
+    troubledValidation <- vFocusOn ObjectFocus meta.key $ do
         validateLocationForShortcut appContext topDownContext meta.key
         ValidityPeriod { notAfter } <- validateObjectValidityPeriod meta now
         rememberNotValidAfter topDownContext notAfter
@@ -1438,18 +1438,21 @@ collectPayloads
         -- For children that are problematic we'll have to fall back
         -- to full validation, for that we beed the parent CA and a valid CRL.
         -- Construct the validation function for such problematic children
-        troubledValidation <-
-                if anyTroubled
-                    then do
-                        caFull   <- either pure id findFullCa
-                        validCrl <- findValidCrl
-                        pure $ \childKey fileName ->
-                                validateTroubledChild caFull fileName validCrl childKey
-                    else pure $ \_ _ ->
-                            -- Should never happen, there are no troubled children
-                            integrityError appContext [i|Impossible happened!|]
+        if anyTroubled
+            then do
+                caFull   <- either pure id findFullCa
+                validCrl <- findValidCrl
+                pure $ \childKey fileName ->
+                        validateTroubledChild caFull fileName validCrl childKey
+            else pure $ \_ _ ->
+                    -- Should never happen, there are no troubled children
+                    integrityError appContext [i|Impossible happened!|]
 
-        collectResults filteredChildren (getChildPayloads troubledValidation)
+    -- The children are in the scope of the CA, not in the one of the manifest:
+    -- the key of the manifest changes with every new manifest of the CA, and 
+    -- with it would where everything under the CA is reported, and so the 
+    -- bucket of every CA under it (PER-CA-REVALIDATION.md, §3.5)
+    collectResults filteredChildren (getChildPayloads troubledValidation)
 
   where
     validationRFC = config.validationConfig.validationRFC

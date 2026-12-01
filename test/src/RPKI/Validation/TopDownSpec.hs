@@ -668,7 +668,10 @@ shouldKeepCaInItsOwnBucket =
                 HU.assertEqual "What the child reported" [NoMFTButCachedMft (toAKI childSki)] (warnings childBucket)
                 HU.assertEqual "The manifest of the child's shortcut"
                     (Just $ T2 childMftKey childCrlKey) (childBucket ^. #manifest)
-
+                -- Every new manifest of the root would change it otherwise
+                let Scopes { validationScope = Scope childScope } = childBucket ^. #entry . #scopes
+                HU.assertBool "The child is entered in the scope of the root, not of its manifest"
+                    (ObjectFocus rootMftKey `notElem` childScope)
                 HU.assertEqual "The pending CA is in its parent's bucket" 1 (rootBucket ^. #pps . #pendingCas)
                 HU.assertEqual "With its publication point" 
                     True (pendingPP `elem` MonoidalMap.keys (unFetcheables $ rootBucket ^. #pps . #fetcheables))
@@ -743,6 +746,7 @@ data BucketTree = BucketTree {
         childKey    :: ObjectKey,
         rootRoa     :: ObjectKey,
         childRoa    :: ObjectKey,
+        rootMftKey  :: ObjectKey,
         childMftKey :: ObjectKey,
         childCrlKey :: ObjectKey,
         pendingPP   :: RpkiURL
@@ -760,6 +764,7 @@ storeBucketTree appContext = do
     let rootSki     = getSKI cert
         childSki    = SKI (mkKI "11111111111111111111")
         pendingSki  = SKI (mkKI "22222222222222222222")
+        rootMftKey  = objectKey 205
         childMftKey = objectKey 203
         childCrlKey = objectKey 204
         pendingPP   = RsyncU pendingRsyncUrl
@@ -778,7 +783,7 @@ storeBucketTree appContext = do
                                 & #key .~ mftKey & validNow 
                                 & #crlShortcut .~ CrlShortcut crlKey (momentAfter fixtureTime (-3600)) (momentAfter fixtureTime 3600)
     shortcutQueue <- newCQueueIO 10
-    replaceMftShortcut shortcutQueue (toAKI rootSki) $ shortcut (objectKey 205) (objectKey 206)
+    replaceMftShortcut shortcutQueue (toAKI rootSki) $ shortcut rootMftKey (objectKey 206)
         [roa rootRoa, ca childKey childSki testRsyncUrl, ca pendingKey pendingSki pendingRsyncUrl]
     replaceMftShortcut shortcutQueue (toAKI childSki) $ shortcut childMftKey childCrlKey [roa childRoa]
     atomically $ closeCQueue shortcutQueue
