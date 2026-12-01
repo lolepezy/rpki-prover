@@ -696,6 +696,23 @@ These are ordered by value. Each one is optional.
    - **Recommended: yes.** The worker side goes into Phase 3, where the bench gets
      `--dirty=log`. The fetcher side replaces the `newObjectAkis` part of Phase 4.
 
+7. **Issue paths under shortcut manifests. Decided 2026-12-01: stable paths.**
+   - Found in Phase 1. `collectPayloads` validated the children of a manifest
+     shortcut under `ObjectFocus` of the manifest's object key. Every CA's entry
+     scope, and every issue path, therefore contained the keys of all its ancestors'
+     manifests, and a new manifest of a hub changed the entry of every CA under it.
+   - Measured on two copies of the master cache 43 minutes apart: 42,089 buckets were
+     replaced, and 41,447 of them had changed only `entry`. The RIPE hub gets 1.6 new
+     manifests an hour and the biggest APNIC hub 6.4. Phase 3 couldn't skip the
+     children of such a hub either, since its skip check compares entries.
+   - The decision: the children are collected in the scope of the CA; the manifest's
+     focus stays only around the checks of the manifest and its CRL. Issue paths of
+     objects under shortcut manifests lose the manifest-key element, an intended
+     difference from master in `/api/validations` and the UI. With it, 632 buckets
+     changed in the same 43 minutes.
+   - The alternatives were leaving the scopes out of the entry and the hash, with
+     Phase 3 rebuilding them from the ancestors' buckets, or accepting the churn.
+
 ## 6. Risks
 
 - **Issue paths in partial runs.** They depend on resuming under the stored `Scopes`
