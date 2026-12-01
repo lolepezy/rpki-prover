@@ -1,0 +1,211 @@
+{-# LANGUAGE StrictData #-}
+
+-- | A bucket is what validating one CA gives: everything validation finds
+-- directly under the manifest of the CA, but nothing of its child CAs, which
+-- have buckets of their own. See PER-CA-REVALIDATION.md, §3.1 and §3.2 for
+-- the rules R1-R6 that decide what goes into which bucket, and §3.5 for how
+-- buckets are stored.
+module RPKI.Validation.TopDown.Bucket where
+
+import           Control.Concurrent.STM
+import           Control.Lens
+
+import           GHC.Generics
+
+import           Data.IORef
+import qualified Data.Map.Monoidal.Strict         as MonoidalMap
+import           Data.Set                         (Set)
+import qualified Data.Set                         as Set
+import           Data.Tuple.Strict
+
+import           RPKI.Domain
+import           RPKI.Reporting
+import           RPKI.Repository
+import           RPKI.Resources.Types
+import           RPKI.Store.Base.Serialisation
+import           RPKI.Util                        (sha256s)
+
+
+-- | A bucket is the CA with this SKI in this TA. The TA is a part of the key,
+-- because a key is claimed once per TA (`visitedAkis`), so the same key can
+-- be validated in two TAs.
+data BucketKey = BucketKey {
+        taName :: TaName,
+        ski    :: SKI
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
+-- | How validation got to the CA, i.e. what it needs to resume there.
+data CaEntry = CaEntry {
+        -- | The certificate that claimed the key
+        certKey           :: ObjectKey,
+        -- | Nothing for the TA certificate
+        parentSki         :: Maybe SKI,
+        pathDepth         :: Int,
+        -- | The scopes the CA was entered with, issues reported in it are under them
+        scopes            :: Scopes,
+        verifiedResources :: Maybe (VerifiedRS PrefixesAndAsns),
+        overclaiming      :: Bool
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
+-- | The publication points of the CA, and of the CAs under it that stopped
+-- before claiming a key of their own (R2).
+data BucketPPs = BucketPPs {
+        fetcheables            :: Fetcheables,
+        rsyncPublicationPoints :: Set RsyncURL,
+        -- | Nothing has been fetched for these CAs yet, see `validateCaNoLimitChecks`
+        pendingCas             :: Int
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
+data CaBucket = CaBucket {
+        key         :: BucketKey,
+        entry       :: CaEntry,
+        -- | The manifest and the CRL that were used, none if the CA failed
+        manifest    :: Maybe (T2 ObjectKey ObjectKey),
+        payloads    :: Payloads,
+        state       :: ValidationState,
+        pps         :: BucketPPs,
+        -- | The earliest expiry or becoming valid of an object in it
+        nextChange  :: EarliestValidityChange,
+        -- | The objects visited for it, the tree size limit counts them
+        objectCount :: Int,
+        -- | Of everything else in the bucket, see `bucketContentHash`
+        contentHash :: Hash
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
+
+-- | The payloads of a CA, while its leaves are being validated.
+data PayloadBuilder = PayloadBuilder {
+        vrps     :: IORef [T2 VrpsPerAs ObjectKey],
+        spls     :: IORef [SplPayload],
+        aspas    :: IORef [Aspa],
+        gbrs     :: IORef [T2 Hash Gbr],
+        bgpCerts :: IORef [BGPSecPayload]
+    }
+    deriving stock (Generic)
+
+-- | A bucket while its CA is being validated. The TA has one of its own, for
+-- what happens outside any CA that claimed a key (R2, R5).
+data BucketBuilder = BucketBuilder {
+        -- | The SKI and the certificate that claimed it (R2)
+        claim       :: IORef (Maybe (T2 SKI ObjectKey)),
+        manifest    :: IORef (Maybe (T2 ObjectKey ObjectKey)),
+        payloads    :: PayloadBuilder,
+        nextChange  :: TVar EarliestValidityChange,
+        fetcheables :: TVar Fetcheables,
+        rsyncPublicationPoints :: TVar (Set RsyncURL),
+        pendingCas  :: TVar Int,
+        objectCount :: TVar Int
+    }
+    deriving stock (Generic)
+
+
+newPayloadBuilder :: IO PayloadBuilder
+newPayloadBuilder = PayloadBuilder <$>
+            newIORef mempty <*>
+            newIORef mempty <*>
+            newIORef mempty <*>
+            newIORef mempty <*>
+            newIORef mempty
+
+newBucketBuilder :: IO BucketBuilder
+newBucketBuilder = do
+    claim    <- newIORef Nothing
+    manifest <- newIORef Nothing
+    payloads <- newPayloadBuilder
+    atomically $ do
+        nextChange  <- newTVar mempty
+        fetcheables <- newTVar mempty
+        rsyncPublicationPoints <- newTVar mempty
+        pendingCas  <- newTVar 0
+        objectCount <- newTVar 0
+        pure BucketBuilder {..}
+
+-- | R2: a CA that didn't claim a key has no bucket, what it found belongs to
+-- the bucket of the CA it was validated from.
+mergeBuilderInto :: BucketBuilder -> BucketBuilder -> IO ()
+mergeBuilderInto source into = do
+    append (.vrps)
+    append (.spls)
+    append (.aspas)
+    append (.gbrs)
+    append (.bgpCerts)
+    atomically $ do
+        merge (.nextChange) (<>)
+        merge (.fetcheables) (<>)
+        merge (.rsyncPublicationPoints) (<>)
+        merge (.pendingCas) (+)
+        merge (.objectCount) (+)
+  where
+    append :: (PayloadBuilder -> IORef [a]) -> IO ()
+    append field = do
+        as <- readIORef $ field source.payloads
+        atomicModifyIORef' (field into.payloads) $ \bs -> (as <> bs, ())
+
+    merge :: (BucketBuilder -> TVar a) -> (a -> a -> a) -> STM ()
+    merge field combine = modifyTVar' (field into) . combine =<< readTVar (field source)
+
+builtPayloads :: PayloadBuilder -> IO Payloads
+builtPayloads builder = do
+    vrps     <- readIORef $ builder ^. #vrps
+    aspas    <- Set.fromList <$> readIORef (builder ^. #aspas)
+    gbrs     <- Set.fromList <$> readIORef (builder ^. #gbrs)
+    bgpCerts <- Set.fromList <$> readIORef (builder ^. #bgpCerts)
+    splPayloads <- readIORef $ builder ^. #spls
+    let spls = Set.fromList [ SplN asn prefix |
+                              SplPayload asn prefixes <- splPayloads,
+                              prefix <- prefixes ]
+    -- A map by the object, not the list of the builder, so that its
+    -- serialisation, and the content hash, don't depend on the order
+    let roas = Roas $ MonoidalMap.fromList $
+                    map (\(T2 roaPayload k) -> (k, roaPayload)) vrps
+    pure Payloads {..}
+
+-- | R6: the payloads of buckets put together. An object is on one manifest,
+-- so the ROAs of buckets don't overlap. If one is on two, the first bucket
+-- has it (§3.6), rather than both of them adding its VRPs.
+mergedPayloads :: [Payloads] -> Payloads
+mergedPayloads ps = Payloads {
+        roas     = mergedRoas $ map (.roas) ps,
+        spls     = foldMap (.spls) ps,
+        aspas    = foldMap (.aspas) ps,
+        gbrs     = foldMap (.gbrs) ps,
+        bgpCerts = foldMap (.bgpCerts) ps
+    }
+
+mergedRoas :: [Roas] -> Roas
+mergedRoas = Roas . foldr (MonoidalMap.unionWith const . unRoas) mempty
+
+builtPPs :: BucketBuilder -> STM BucketPPs
+builtPPs builder =
+    BucketPPs <$> readTVar (builder ^. #fetcheables)
+              <*> readTVar (builder ^. #rsyncPublicationPoints)
+              <*> readTVar (builder ^. #pendingCas)
+
+-- | The earliest moment when an object that isn't valid yet becomes valid.
+becomingValid :: Validations -> EarliestValidityChange
+becomingValid (Validations issues) =
+    foldMapOf (folded . folded . issueValidationErrors) validFrom issues
+  where
+    validFrom = \case
+        ObjectValidityIsInTheFuture notBefore _  -> EarliestValidityChange notBefore
+        ThisUpdateTimeIsInTheFuture thisUpdate _ -> EarliestValidityChange thisUpdate
+        _                                        -> mempty
+
+-- | A bucket is written again only when this hash changes (§3.5). The time it
+-- took and the version that validated it aren't content.
+--
+-- It's computed when the CA is finished, on the thread that validated it:
+-- for all the TAs it's hundreds of milliseconds.
+bucketContentHash :: CaBucket -> Hash
+bucketContentHash bucket = sha256s $ serialise_ $
+    bucket & #contentHash .~ Hash mempty
+           & #state . #topDownMetric . #validationMetrics
+                %~ fmap (\m -> m & #totalTimeMs .~ mempty & #validatedBy .~ mempty)

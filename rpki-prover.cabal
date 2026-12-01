@@ -252,6 +252,7 @@ library
       RPKI.Validation.ObjectValidation
       RPKI.Validation.ResourceValidation
       RPKI.Validation.TopDown
+      RPKI.Validation.TopDown.Bucket
       RPKI.Validation.TopDown.Context
       RPKI.Validation.TopDown.Shortcuts
       RPKI.Validation.TopDown.TaCert
