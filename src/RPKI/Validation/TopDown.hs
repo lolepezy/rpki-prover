@@ -136,8 +136,8 @@ data TopDownResult = TopDownResult {
         -- that hadn't been tried yet
         pendingCas             :: Sum Int,
         -- | The buckets of the CAs, the payloads and the validations above are
-        -- put together from them (R6). Nothing if the TA didn't finish, then
-        -- there are only some of them.
+        -- put together from them (R6). Decision 2: Nothing if the TA didn't 
+        -- finish, then its stored buckets stay; none if its validation failed.
         buckets                :: Maybe [CaBucket]
     }
     deriving stock (Show, Eq, Ord, Generic)    
@@ -260,7 +260,10 @@ validateTA appContext@AppContext{..} tal topDownContext = do
                     & #earliestValidityChange .~ earliestValidityChange
                     & #snapshotCandidates .~ snapshotCandidates
                     & #pendingCas .~ pendingCas
-                    & #buckets ?~ buckets
+                    -- Decision 2: a TA whose validation failed has no payloads, as
+                    -- before buckets, so it has no buckets. What they reported is
+                    -- in the validations of the TA.
+                    & #buckets ?~ []
         Right _ -> do
             let payloads = mergedPayloads $ map (.payloads) buckets
             let roas = payloads ^. #roas
