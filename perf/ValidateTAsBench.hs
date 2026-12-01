@@ -48,7 +48,8 @@ module Main where
 
 import           Control.Concurrent.STM  (newTVarIO)
 import           Control.Lens            ((&), (.~), (^.))
-import           Control.Monad           (forM, forM_, unless, (<=<))
+import           Control.Monad           (forM, forM_, unless, void, when, (<=<))
+import           Control.Exception       (evaluate)
 
 import qualified Data.ByteString.Lazy     as LBS
 import           Data.Either              (rights)
@@ -64,7 +65,8 @@ import qualified Data.Text                as Text
 
 import           GHC.Clock               (getMonotonicTimeNSec)
 import           GHC.Conc                (getNumCapabilities)
-import           GHC.Stats               (RTSStats (..), getRTSStats, getRTSStatsEnabled)
+import           GHC.Stats               (RTSStats (..), GCDetails (..), getRTSStats, getRTSStatsEnabled)
+import           System.Mem              (performMajorGC)
 
 import           System.Directory        (createDirectoryIfMissing, doesFileExist)
 import           System.CPUTime          (getCPUTime)
@@ -79,7 +81,10 @@ import           RPKI.AppTypes           (Count (..), Size (..), WorldVersion)
 import           RPKI.Config
 import           RPKI.Domain             (Roas (..), TaName (..), URI (..), ValidationRFC (..))
 import           RPKI.Reporting          (ValidationState)
-import           RPKI.Domain.Vrps        (estimateVrpCountRoas)
+import           RPKI.Domain.Vrps        (estimateVrpCountRoas, toVrps, vrpsCount)
+import           RPKI.Domain             (PerTA (..), perTA)
+import           RPKI.BucketIndex        (emptyBucketIndex, loadBucketIndex)
+import           RPKI.RTR.UniqueVrps     (toUniqueVrps)
 import           RPKI.Logging
 import           RPKI.Meta.UniqueId      (thisExecutableVersion)
 import           RPKI.Messages           (formatValidations)
@@ -88,7 +93,7 @@ import           RPKI.Reporting          (Validations (..), MetricMap (..))
 import           RPKI.Store.AppSqliteStorage
 import qualified RPKI.Store.Database     as DB
 import           RPKI.TAL                (TAL, getTaName, parseTAL)
-import           RPKI.Time               (Instant (..), thisInstant, unNow, TimeMs (..))
+import           RPKI.Time               (Instant (..), thisInstant, unNow, TimeMs (..), timedMS)
 import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
 import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..))
@@ -259,6 +264,53 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
               && Sum (sum $ map (^. #pps . #pendingCas) bs) == r ^. #pendingCas
             | r <- Map.elems results, Just bs <- [r ^. #buckets] ]
     printf "          publication points of the buckets are the TAs': %s\n" (show ppsOfBuckets)
+
+    -- What the HTTP API reads of the version, and what RTR serves from the
+    -- index of the main process, are the payloads of the TAs
+    (stored, TimeMs elapsedReadBack) <- timedMS $ DB.roTxT database $ \tx -> (,,,,,)
+        <$> DB.getRoas tx saveVersion <*> DB.getAspas tx saveVersion <*> DB.getBgps tx saveVersion
+        <*> DB.getSpls tx saveVersion <*> DB.getGbrs tx saveVersion <*> DB.getBucketChangesSince tx Nothing
+    let (storedRoas, storedAspas, storedBgps, storedSpls, storedGbrs, current) = stored
+        validated = [ (ta, r ^. #payloads) | (ta, r) <- Map.toList results, Just _ <- [r ^. #buckets] ]
+        withoutEmpty = filter ((/= mempty) . snd)
+        index = maybe emptyBucketIndex
+                    (\c -> loadBucketIndex (c ^. #upTo) [ (k, p) | (k, _, p) <- c ^. #changed ]) current
+        sameVrps a b = vrpsCount a == vrpsCount b && toUniqueVrps a == toUniqueVrps b
+        readBack = and
+            [ withoutEmpty [ (ta, p ^. #roas) | (ta, p) <- validated ]
+                == withoutEmpty [ (ta, roas) | (ta, roas) <- perTA storedRoas, ta `elem` map fst validated ]
+            , storedAspas == Just (foldMap ((^. #aspas) . snd) validated)
+            , storedBgps  == Just (foldMap ((^. #bgpCerts) . snd) validated)
+            , storedSpls  == Just (foldMap ((^. #spls) . snd) validated)
+            , storedGbrs  == Just (foldMap ((^. #gbrs) . snd) validated)
+            , and [ sameVrps (toVrps $ p ^. #roas) (maybe mempty (^. #vrps) $ Map.lookup ta $ index ^. #perTa)
+                    && Just (p ^. #aspas) == fmap (^. #aspas) (Map.lookup ta $ index ^. #perTa)
+                    && Just (p ^. #bgpCerts) == fmap (^. #bgpSec) (Map.lookup ta $ index ^. #perTa)
+                  | (ta, p) <- validated ]
+            ]
+    printf "          payloads read back from the buckets are the TAs': %s (in %dms)\n" (show readBack) elapsedReadBack
+
+    -- What an HTTP request of the VRPs of a version reads
+    (vrpCount, TimeMs elapsedVrps) <- timedMS $ DB.roTxT database $ \tx -> do
+        vrps <- DB.getVrps tx saveVersion
+        evaluate $ sum $ map (vrpsCount . snd) $ perTA vrps
+    printf "          VRPs of the version read in %dms (%d VRPs)\n" elapsedVrps vrpCount
+
+    -- What the index of the main process takes in memory
+    statsEnabled <- getRTSStatsEnabled
+    when statsEnabled $ do
+        let loadIndex = do 
+                Just c <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing
+                evaluate $ loadBucketIndex (c ^. #upTo) [ (k, p) | (k, _, p) <- c ^. #changed ]
+        performMajorGC
+        before <- gcdetails_live_bytes . gc <$> getRTSStats
+        idx <- loadIndex
+        void $ evaluate $ Map.size $ idx ^. #uniqueCounts
+        performMajorGC
+        after <- gcdetails_live_bytes . gc <$> getRTSStats
+        printf "          the index of the main process takes %dMB (%d buckets)\n"
+            ((fromIntegral after - fromIntegral before :: Int64) `div` 1_000_000) 
+            (sum $ map Map.size $ Map.elems $ idx ^. #buckets)
 
     -- Validation works with the cache only, so the one time metric here is
     -- ValidationMetric.totalTimeMs, summed across TAs. TAs are validated
