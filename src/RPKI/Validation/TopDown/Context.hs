@@ -8,6 +8,9 @@ module RPKI.Validation.TopDown.Context where
 import           Effectful
 import           Control.Concurrent.STM
 import           Control.Monad                    (unless)
+import           Effectful.Error.Static           (Error)
+import           Effectful.Reader.Static          (Reader)
+import           Effectful.State.Static.Shared    (State)
 
 import           Control.Lens hiding (children)
 
@@ -19,6 +22,7 @@ import           Data.Foldable
 import           Data.IORef
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
+import           Data.Generics.Product.Typed      (typed)
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
@@ -41,17 +45,9 @@ import qualified RPKI.Store.Database    as DB
 import           RPKI.Time
 import           RPKI.Util
 import           RPKI.Validation.Types
+import           RPKI.Validation.TopDown.Bucket
 import           RPKI.Validation.TopDown.Shortcuts
 
-
-data PayloadBuilder = PayloadBuilder {
-        vrps     :: IORef [T2 VrpsPerAs ObjectKey],
-        spls     :: IORef [SplPayload],        
-        aspas    :: IORef [Aspa],
-        gbrs     :: IORef [T2 Hash Gbr],
-        bgpCerts :: IORef [BGPSecPayload]
-    }
-    deriving stock (Generic)        
 
 -- Auxiliarry structure used in top-down validation. It has a lot of global variables 
 -- but it's lifetime is limited to one top-down validation run.
@@ -62,13 +58,16 @@ data TopDownContext = TopDownContext {
         currentPathDepth        :: Int,
         interruptedByLimit      :: TVar Limited,
         treeSize                :: TVar Int,
-        payloadBuilder          :: PayloadBuilder,
+        -- | The bucket of the CA being validated, see `withCaBucket`. Until a 
+        -- CA claims a key, it's the one of the TA (R5).
+        bucket                  :: BucketBuilder,
+        -- | The buckets of the TA, as its CAs finish
+        buckets                 :: IORef [CaBucket],
         overclaimingHappened    :: Bool,
         fetcheables             :: TVar Fetcheables,
         -- | The rsync publication points of the CAs as they are in the 
         -- certificates, fetcheables can have a directory above them
         rsyncPublicationPoints  :: TVar (Set RsyncURL),
-        earliestNotValidAfter   :: TVar EarliestValidityChange,        
         visitedAkis             :: TVar (Set AKI),
         -- | RRDP repositories to fetch from a snapshot next time, with why: 
         -- the cache doesn't have what the manifests of a CA there say, 
@@ -125,21 +124,14 @@ data Limited = CanProceed | FirstToHitLimit | AlreadyReportedLimit
     deriving stock (Show, Eq, Ord, Generic)
 
 
-newPayloadBuilder :: IO PayloadBuilder 
-newPayloadBuilder = PayloadBuilder <$> 
-            newIORef mempty <*>
-            newIORef mempty <*>
-            newIORef mempty <*>
-            newIORef mempty <*>
-            newIORef mempty
-
 newTopDownContext :: MonadIO m =>
                     TaName
                     -> AllTasTopDownContext
                     -> m TopDownContext
 newTopDownContext taName allTas = 
     liftIO $ do 
-        payloadBuilder <- newPayloadBuilder
+        bucket  <- newBucketBuilder
+        buckets <- newIORef mempty
         atomically $ do
             let verifiedResources = Nothing
                 currentPathDepth = 0
@@ -148,7 +140,6 @@ newTopDownContext taName allTas =
             treeSize                <- newTVar 0
             fetcheables             <- newTVar mempty                 
             rsyncPublicationPoints  <- newTVar mempty
-            earliestNotValidAfter   <- newTVar mempty
             visitedAkis             <- newTVar mempty
             snapshotCandidates      <- newTVar mempty
             pendingCas              <- newTVar 0
@@ -220,18 +211,21 @@ verifyLimit hitTheLimit limit =
 -- to GC this object from the cache -- if it's not visited for too long, it is 
 -- removed.
 markAsUsed :: ValidatorIO es => TopDownContext -> ObjectKey -> Eff es ()
-markAsUsed TopDownContext { allTas = AllTasTopDownContext {..}, treeSize = taTreeSize } k = 
+markAsUsed TopDownContext { allTas = AllTasTopDownContext {..}, treeSize = taTreeSize, bucket } k = 
     liftIO $ atomically $ do
         visited <- readTVar visitedKeys
         unless (Set.member k visited) $ do
             writeTVar visitedKeys $! Set.insert k visited
             modifyTVar' taTreeSize (+ 1)
+            modifyTVar' (bucket ^. #objectCount) (+ 1)
 
+-- | Also gives the key of the object, if it is in the cache
 markAsUsedByHash :: ValidatorIO es => 
-                    AppContext -> TopDownContext -> Hash -> Eff es ()
+                    AppContext -> TopDownContext -> Hash -> Eff es (Maybe ObjectKey)
 markAsUsedByHash AppContext {..} topDownContext hash = do
     key <- roTxT database $ \tx -> DB.getKeyByHash tx hash
     for_ key $ markAsUsed topDownContext              
+    pure key
 
 bumpCounterBy :: (MonadIO m, Num a) =>
                 s -> Getting (IORef a) s (IORef a) -> a -> m ()
@@ -240,7 +234,80 @@ bumpCounterBy counters counterLens n = liftIO $
 
 rememberNotValidAfter :: MonadIO m => TopDownContext -> Instant -> m ()
 rememberNotValidAfter TopDownContext {..} notAfter = 
-    liftIO $ atomically $ modifyTVar' earliestNotValidAfter (<> EarliestValidityChange notAfter)
+    liftIO $ atomically $ modifyTVar' (bucket ^. #nextChange) (<> EarliestValidityChange notAfter)
+
+-- | The manifest and the CRL that the CA is validated with, for its bucket
+rememberManifest :: MonadIO m => TopDownContext -> ObjectKey -> ObjectKey -> m ()
+rememberManifest TopDownContext {..} mftKey crlKey = 
+    liftIO $ writeIORef (bucket ^. #manifest) $ Just $ T2 mftKey crlKey
+
+-- | R2: the CA claims the key. Only then it gets a bucket.
+claimBucket :: MonadIO m => TopDownContext -> SKI -> ObjectKey -> m ()
+claimBucket TopDownContext {..} ski certKey = 
+    liftIO $ writeIORef (bucket ^. #claim) $ Just $ T2 ski certKey
+
+{- | R1: validate a CA with a bucket builder of its own, in a `runValidator` of 
+its own. What it reports and accepts goes into its bucket, except what a CA 
+under it takes into the bucket of that CA.
+
+R2: if the CA doesn't claim a key, e.g. its certificate isn't valid or nothing 
+has been fetched for it yet, there's no bucket. Then what it found, the state 
+too, belongs to the caller, as it does without buckets.
+
+The CA hands back what it reported at the scope it was entered with (R3). A 
+hosted CA shares the publication point of its parent, so its issues about 
+itself end up in the same scope as the entry of its certificate, which is 
+what tells whether the entry is troubled. Its errors are thrown without the 
+state they came with: that's in the bucket.
+-}
+withCaBucket :: ValidatorIO es =>
+                TopDownContext
+            -> (TopDownContext -> Eff (Reader Scopes : Error AppError : State ValidationState : es) ())
+            -> Eff es (Set VIssue)
+withCaBucket topDownContext validate = do
+    scopes  <- askScopes
+    builder <- liftIO newBucketBuilder
+    (r, vs) <- runValidator scopes $ validate $ topDownContext & #bucket .~ builder
+    liftIO (readIORef $ builder ^. #claim) >>= \case
+        Nothing -> do
+            liftIO $ mergeBuilderInto builder (topDownContext ^. #bucket)
+            embedState vs
+            fromValue r
+            pure mempty
+
+        Just (T2 ski certKey) -> do
+            -- The bucket of the caller is the parent's, it has claimed a key 
+            -- before validating its children
+            parentSki <- fmap (\(T2 s _) -> s) <$> liftIO (readIORef $ topDownContext ^. #bucket . #claim)
+            manifest  <- liftIO $ readIORef $ builder ^. #manifest
+            payloads  <- liftIO $ builtPayloads $ builder ^. #payloads
+            (pps, nextChange, objectCount) <- liftIO $ atomically $ (,,)
+                <$> builtPPs builder
+                <*> readTVar (builder ^. #nextChange)
+                <*> readTVar (builder ^. #objectCount)
+            let entry = CaEntry {
+                    certKey           = certKey,
+                    parentSki         = parentSki,
+                    pathDepth         = topDownContext ^. #currentPathDepth,
+                    scopes            = scopes,
+                    verifiedResources = topDownContext ^. #verifiedResources,
+                    overclaiming      = topDownContext ^. #overclaimingHappened
+                }
+            let bucket = CaBucket {
+                    key         = BucketKey (topDownContext ^. #taName) ski,
+                    entry       = entry,
+                    manifest    = either (const Nothing) (const manifest) r,
+                    payloads    = payloads,
+                    state       = vs,
+                    pps         = pps,
+                    nextChange  = nextChange <> becomingValid (vs ^. typed),
+                    objectCount = objectCount,
+                    contentHash = Hash mempty
+                }
+            let !caBucket = bucket & #contentHash .~ bucketContentHash bucket
+            liftIO $ atomicModifyIORef' (topDownContext ^. #buckets) $ \bs -> (caBucket : bs, ())
+            fromValue r
+            pure $! getIssues (scopes ^. typed) (vs ^. typed)
 
 -- | The repository is to be fetched from a snapshot next time.
 rememberSnapshotCandidate :: MonadIO m => TopDownContext -> RrdpURL -> Set Text -> m ()
@@ -302,7 +369,7 @@ acceptLeaf topDownContext source child = do
     -- evaluated first, not a thunk that holds on to the whole shortcut
     keep :: MonadIO m => Getting (IORef [a]) PayloadBuilder (IORef [a]) -> a -> m ()
     keep field !a = liftIO $
-        atomicModifyIORef' (topDownContext.payloadBuilder ^. field) $ \as -> (a : as, ())
+        atomicModifyIORef' (topDownContext.bucket.payloads ^. field) $ \as -> (a : as, ())
 
 oneMoreCert, oneMoreRoa, oneMoreMft, oneMoreCrl :: Validator es => Eff es ()
 oneMoreGbr, oneMoreAspa, oneMoreBgp, oneMoreSpl :: Validator es => Eff es ()
