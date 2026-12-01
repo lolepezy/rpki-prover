@@ -363,14 +363,24 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
             let reportError message = do 
                     logError logger message
                     let commonVS = workerVS <> limitsVS
+                    -- Added to, not replaced: the worker may have saved the 
+                    -- version before it failed (C2)
                     DB.rwTxT database $ \tx -> do
-                        DB.saveValidationVersion tx worldVersion mempty commonVS
+                        DB.addCommonValidations tx worldVersion commonVS
                     updatePrometheus (commonVS ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion
                     pure Nothing
 
             case z of 
-                Left e ->
-                    reportError [i|Validator process failed: #{e}.|]
+                Left e -> do
+                    r <- reportError [i|Validator process failed: #{e}.|]
+                    -- C2: the worker may have saved the version before it failed
+                    (idx, changedTas) <- catchUpBucketIndex appContext
+                    case idx ^. #version of 
+                        Just savedVersion | not (Set.null changedTas) -> do 
+                            logInfo logger [i|The validator saved version #{savedVersion} before it failed, it is served.|]
+                            Just . snd <$> publish savedVersion idx mempty
+                        _ -> 
+                            pure r
 
                 Right (ValidationResult vs discovered) -> do
                     adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
