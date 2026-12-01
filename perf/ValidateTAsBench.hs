@@ -29,6 +29,9 @@
 --
 -- `--debug` logs TopDown's counters of the paths it took.
 --
+-- `--tas=ripe,arin` validates only these TAs, as a validation worker that
+-- got only them does.
+--
 -- `--max-depth=N`, `--max-tree-size=N` and `--max-repositories=N` set the
 -- limits of validation, as `--max-certificate-path-depth`, 
 -- `--max-total-tree-size` and `--max-ta-repositories` do for the program.
@@ -98,7 +101,7 @@ main :: IO ()
 main = do
     (flags, args) <- List.partition ("--" `List.isPrefixOf`) <$> getArgs
     let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug"]
-                   || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--max-depth=", "--max-tree-size=", "--max-repositories="]
+                   || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--tas=", "--max-depth=", "--max-tree-size=", "--max-repositories="]
     -- A mistyped flag would quietly compare the wrong things
     case filter (not . knownFlag) flags of
         []      -> pure ()
@@ -126,7 +129,11 @@ main = do
     -- At debug level validation only adds TopDown's counters of what it did
     let logLevel = if hasFlag "--debug" then DebugL else InfoL
     withLogger (newLogConfig logLevel MainLog) $ \logger -> do
-        tals <- ensureTals logger talDir
+        allTals <- ensureTals logger talDir
+        let tals = case [ t | Just t <- map (List.stripPrefix "--tas=") flags ] of
+                []    -> allTals
+                t : _ -> let names = Text.splitOn "," (Text.pack t)
+                         in [ tal | tal <- allTals, unTaName (getTaName tal) `elem` names ]
 
         cpuCount_ <- fromIntegral <$> getNumCapabilities
         let config = defaultConfig
