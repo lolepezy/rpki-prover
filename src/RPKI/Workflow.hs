@@ -5,7 +5,8 @@ module RPKI.Workflow (
     runValidatorWorkflow,
     runValidation,
     runCacheCleanup,
-    rollBackLongTransactions
+    rollBackLongTransactions,
+    catchUpBucketIndex
 ) where
 
 import           Control.Concurrent              as Conc
@@ -37,12 +38,14 @@ import           System.FilePath                  ((</>))
 import           System.Posix.Signals
 
 import           RPKI.AppState
+import           RPKI.BucketIndex
+import           RPKI.RTR.UniqueVrps (countUniqueVrps)
 import           RPKI.AppMonad
 import           RPKI.AppTypes
 import           RPKI.Config
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
-import           RPKI.RTR.Types (emptyRtrPayloads)
+import           RPKI.RTR.Types (RtrPayloads, emptyRtrPayloads)
 import           RPKI.Messages
 import           RPKI.Reporting
 import           RPKI.Fetch.Fetch
@@ -366,8 +369,8 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                     pure Nothing
 
             case z of 
-                Left e -> 
-                    reportError [i|Validator process failed: #{e}.|]                    
+                Left e ->
+                    reportError [i|Validator process failed: #{e}.|]
 
                 Right (ValidationResult vs discovered) -> do
                     adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
@@ -382,36 +385,41 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                     atomically $ modifyTVar' (workflowShared ^. #pendingCas) $ Map.union $
                         fmap (^. #pendingCas) discovered
 
-                    -- The worker has saved the version, SLURM is read and
-                    -- stored for it here since the worker doesn't read files.
-                    -- Workers' limit problems are added to it here as well.
-                    (slurmVS, maybeSlurm) <- reReadSlurm appContext
-                    let commonVS = slurmVS <> limitsVS
-                    when (isJust maybeSlurm || commonVS /= mempty) $
-                        DB.rwTxT database $ \tx -> do
-                            for_ maybeSlurm $ DB.saveSlurm tx worldVersion
-                            DB.addCommonValidations tx worldVersion commonVS
+                    ((idx, changedTas), elapsed) <- timedMS $ catchUpBucketIndex appContext
+                    let indexVersion = idx ^. #version
+                    logDebug logger $ [i|Brought the bucket index up to version #{indexVersion}, |] <>
+                                      [i|changed TAs: #{Set.toList changedTas}, took #{elapsed}ms.|]
+
+                    (commonVS, !q) <- publish worldVersion idx limitsVS
 
                     let topDownState = workerVS <> vs <> commonVS
                     logDebug logger [i|Validation result: 
 #{formatValidations (topDownState ^. typed)}.|]
                     updatePrometheus (topDownState ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion                        
-                    
-                    (!q, elapsed) <- timedMS $ reReadAndUpdatePayloads maybeSlurm
-                    logDebug logger [i|Re-read payloads, took #{elapsed}ms.|]
                     pure $ Just q
           where
-            reReadAndUpdatePayloads maybeSlurm = do 
-                DB.roTxT database (\tx -> DB.getRtrPayloads tx worldVersion) >>= \case
-                    Nothing -> do 
-                        logError logger [i|Something weird happened, could not re-read VRPs.|]
-                        pure (emptyRtrPayloads, emptyRtrPayloads)
-                    Just rtrPayloads -> atomically $ do                                                    
-                        slurmedPayloads <- completeVersion appState worldVersion rtrPayloads maybeSlurm 
+            -- Serve the payloads of the buckets as the version. SLURM is read and
+            -- stored for it here since the worker doesn't read files, the unique 
+            -- VRP counts are added here since they're about all the TAs, and so
+            -- are the limit problems of workers.
+            publish version idx limitsVS = do
+                (slurmVS, maybeSlurm) <- reReadSlurm appContext
+                (r, elapsed) <- timedMS $ do
+                    let !rtrPayloads = rtrPayloadsOf idx
+                    -- Counted before the write transaction, it sorts all the VRPs
+                    countsVS <- uniqueVrpCountsState idx rtrPayloads
+                    let commonVS = slurmVS <> limitsVS <> countsVS
+                    DB.rwTxT database $ \tx -> do
+                        for_ maybeSlurm $ DB.saveSlurm tx version
+                        DB.addCommonValidations tx version commonVS
+                    atomically $ do
+                        slurmedPayloads <- completeVersion appState version rtrPayloads maybeSlurm 
                         writeTVar (appState ^. #settled) . allSettled =<< readTVar (workflowShared ^. #pendingCas)
                         when (config ^. #withValidityApi) $
                             updatePrefixIndex appState slurmedPayloads
-                        pure (rtrPayloads, slurmedPayloads)
+                        pure (commonVS, (rtrPayloads, slurmedPayloads))
+                logDebug logger [i|Re-read payloads, took #{elapsed}ms.|]
+                pure r
                           
 
     -- Only TAs whose certificate actually changed (a first-ever download, or a
@@ -590,38 +598,34 @@ reReadSlurm AppContext {..} =
 runValidation :: AppContext
             -> WorldVersion
             -> [TAL]
-            -> [TaName]
             -> IO (ValidationState, Map TaName TaValidationResult)
-runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames = do
+runValidation appContext@AppContext {..} worldVersion talsToValidate = do
 
-    -- C3: the buckets of the TAs as they are before the run, it writes what
+    -- C3: the buckets of the TAs as they are before the run, it writes what 
     -- it changes in them
-    bucketBases <- DB.roTxT database $ \tx ->
+    bucketBases <- DB.roTxT database $ \tx -> 
                     DB.getCurrentBucketHashes tx (map getTaName talsToValidate)
 
     results <- validateMultipleTAs appContext worldVersion talsToValidate
 
-    -- Hashing every bucket is done before the write transaction. A TA that
+    -- Hashing every bucket is done before the write transaction. A TA that 
     -- didn't finish has only some of its buckets, the stored ones stay.
-    (bucketWrites, hashElapsed) <- timedMS $ do
+    (bucketWrites, hashElapsed) <- timedMS $ do 
         let writes = DB.prepareBucketWrites bucketBases $ Map.mapMaybe (^. #buckets) results
         void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
         pure writes
 
+    -- The validations of the TAs, their payloads are in the buckets
+    let validationsToSave = toPerTA
+            $ map (\(ta, r) -> (ta, r ^. #topDownValidations))
+            $ Map.toList $ addVersionPerTA results
+
     -- Save all the results into the database. SLURM is not read here, the
-    -- main process applies it after re-reading the payloads.
-    ((deleted, updatedValidation, savedBuckets), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
+    -- main process applies it after re-reading the payloads. Neither are the
+    -- unique VRP counts, it has all the VRPs.
+    ((deleted, savedBuckets), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
 
-        let results' = addVersionPerTA results
-        updatedValidation <- addUniqueVrpCountsToMetrics tx results'
-
-        -- The validations of the TAs, their payloads are in the buckets
-        let resultsToSave = toPerTA
-                $ map (\(ta, r) -> (ta, r ^. #topDownValidations))
-                $ Map.toList results'
-
-        DB.saveValidationVersion tx worldVersion
-            resultsToSave updatedValidation
+        DB.saveValidationVersion tx worldVersion validationsToSave mempty
 
         savedBuckets <- DB.saveBuckets tx worldVersion bucketWrites
 
@@ -629,48 +633,26 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
         -- so after adding one, check if the oldest one(s) should be deleted.
         deleted <- DB.deleteOldestVersionsIfNeeded tx (config ^. #versionNumberToKeep)
 
-        let validations = updatedValidation <> allTAs resultsToSave
-
         forceSnapshotForReferencialIssues tx $ foldMap (^. #snapshotCandidates) results
 
-        pure (deleted, validations, savedBuckets)
+        pure (deleted, savedBuckets)
 
     let deletedStr = case deleted of
             [] -> "none"
             _  -> show deleted
     logDebug logger [i|Saved payloads for the version #{worldVersion}, deleted #{deletedStr} oldest version(s) in #{elapsed}ms.|]
     let DB.SavedBuckets { written = bucketsWritten, closed = bucketsClosed, refused = bucketsRefused } = savedBuckets
-    logDebug logger $ [i|Buckets: #{bucketsWritten} written, #{bucketsClosed} replaced or deleted, |] <>
+    logDebug logger $ [i|Buckets: #{bucketsWritten} written, #{bucketsClosed} replaced or deleted, |] <> 
                       [i|hashed in #{hashElapsed}ms.|]
     unless (null bucketsRefused) $
         logError logger $ [i|The buckets of #{bucketsRefused} were written by another run since this one |] <>
                           [i|started, they are left as they are.|]
 
-    pure (updatedValidation, 
+    pure (allTAs validationsToSave,
         Map.map (\r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
                             (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas)) results)
 
   where
-    addUniqueVrpCountsToMetrics tx results = do
-
-        previousVersion <- DB.previousVersion tx worldVersion
-
-        vrps <- forM allTaNames $ \taName -> do
-            case Map.lookup taName results of
-                Just p  -> pure (taName, toVrps $ p ^. typed)
-                Nothing -> case previousVersion of
-                        Nothing -> pure (taName, mempty)
-                        Just pv -> (taName, ) <$> DB.getVrpsForTA tx pv taName
-   
-        pure $ addUniqueVRPCount (toPerTA vrps) mempty
-      where
-        addUniqueVRPCount vrps !vs = let
-                vrpCountLens = typed @Metrics . #vrpCounts
-                (perTaCounts, allTasCount) = uniqueVrpCounts vrps
-                totalUnique = Count (fromIntegral allTasCount)
-                perTaUnique = fmap (Count . fromIntegral) perTaCounts
-            in vs & vrpCountLens . #totalUnique .~ totalUnique                
-                  & vrpCountLens . #perTaUnique .~ perTaUnique
 
     addVersionPerTA :: Map TaName TopDownResult -> Map TaName TopDownResult
     addVersionPerTA = 
@@ -755,41 +737,96 @@ runCacheCleanup appContext@AppContext {..} worldVersion = do
 
 -- | Load the state corresponding to the last completed validation version.
 -- 
+-- It's done under the lock of the bucket index, as bringing it up to date 
+-- after a validation is (C2). If the first validation has got there first, 
+-- what it has is newer.
 loadStoredAppState :: AppContext -> IO (Maybe WorldVersion)
 loadStoredAppState appContext@AppContext {..} = do
     Now now' <- thisInstant
     let revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval    
-    DB.roTxT database $ \tx ->
-        DB.getLatestVersion tx >>= \case
-            Nothing  -> pure Nothing
+    modifyMVar (appState ^. #bucketIndex) $ \idx -> 
+        case idx ^. #version of 
+            Just _  -> pure (idx, Nothing)
+            Nothing -> do 
+                stored <- DB.roTxT database $ \tx ->
+                    DB.getLatestVersion tx >>= \case
+                        Nothing  -> pure Nothing
 
-            Just lastVersion
-                | versionIsOld now' revalidationInterval lastVersion -> do
-                    logInfo logger [i|Last cached version #{lastVersion} is too old to be used, will re-run validation.|]
-                    pure Nothing
+                        Just lastVersion
+                            | versionIsOld now' revalidationInterval lastVersion -> do
+                                logInfo logger [i|Last cached version #{lastVersion} is too old to be used, will re-run validation.|]
+                                pure Nothing
 
-                | otherwise -> do
-                    (payloads, elapsed) <- timedMS $ do
-                        -- SLURM is stored by the main process after the validation 
-                        -- worker has saved the version, so if the main process died in 
-                        -- between, there's none for this version. The files are what 
-                        -- counts anyway, so read them rather than serve unfiltered payloads.
-                        slurm <- DB.getSlurm tx lastVersion >>= \case
-                                    Just stored -> pure $ Just stored
-                                    Nothing     -> snd <$> reReadSlurm appContext
-                        payloads <- DB.getRtrPayloads tx lastVersion
-                        for_ payloads $ \payloads' -> do 
-                            slurmedPayloads <- atomically $ completeVersion appState lastVersion payloads' slurm                            
-                            when (config ^. #withValidityApi) $                                
-                                -- do it in a separate thread to speed up the startup
-                                forkLogged logger [i|Exception in updating prefix index for #{lastVersion}|]
-                                    $ atomically $ updatePrefixIndex appState slurmedPayloads
-                        pure payloads
-                    for_ payloads $ \p -> do 
-                        let vrps = p ^. #vrps
+                            | otherwise -> do
+                                -- SLURM is stored by the main process after the validation 
+                                -- worker has saved the version, so if the main process died in 
+                                -- between, there's none for this version. The files are what 
+                                -- counts anyway, so read them rather than serve unfiltered payloads.
+                                slurm <- DB.getSlurm tx lastVersion >>= \case
+                                            Just stored -> pure $ Just stored
+                                            Nothing     -> snd <$> reReadSlurm appContext
+                                (buckets, elapsed) <- timedMS $ DB.getBucketChangesSince tx Nothing
+                                pure $ Just (lastVersion, slurm, buckets, elapsed)
+
+                case stored of 
+                    Just (lastVersion, slurm, Just buckets, elapsed) -> do
+                        let idx' = loadBucketIndex (buckets ^. #upTo) [ (k, p) | (k, _, p) <- buckets ^. #changed ]
+                        let payloads = rtrPayloadsOf idx'
+                        slurmedPayloads <- atomically $ completeVersion appState lastVersion payloads slurm
+                        when (config ^. #withValidityApi) $                                
+                            -- do it in a separate thread to speed up the startup
+                            forkLogged logger [i|Exception in updating prefix index for #{lastVersion}|]
+                                $ atomically $ updatePrefixIndex appState slurmedPayloads
+                        let vrpCount    = estimateVrpCount $ payloads ^. #vrps
+                            bucketCount = length $ buckets ^. #changed
                         logInfo logger $ [i|Last cached version #{lastVersion} used to initialise |] <>
-                                         [i|current state (#{estimateVrpCount vrps} VRPs), took #{elapsed}ms.|]
-                    pure $ Just lastVersion
+                                         [i|current state (#{vrpCount} VRPs), #{bucketCount} buckets read in #{elapsed}ms.|]
+                        pure (idx', Just lastVersion)
+                    _ -> 
+                        pure (idx, Nothing)
+
+
+-- | Bring the bucket index up to the last version that wrote buckets (C2), with 
+-- what changed after the version it has. It's all read again if it has none, 
+-- or if what changed after it is pruned already. Gives the TAs that changed.
+catchUpBucketIndex :: AppContext -> IO (BucketIndex, Set.Set TaName)
+catchUpBucketIndex AppContext {..} =
+    modifyMVar (appState ^. #bucketIndex) $ \idx -> do
+        changes <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx (idx ^. #version)
+        r <- case changes of 
+            Just c -> 
+                pure $ applyBucketChanges (c ^. #upTo) (rtrRows c) (c ^. #deleted) idx
+            Nothing -> do
+                let indexVersion = idx ^. #version
+                logInfo logger [i|The bucket index of version #{indexVersion} is older than the oldest version kept, reading all buckets.|]
+                everything <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing
+                let idx' = maybe emptyBucketIndex (\c -> loadBucketIndex (c ^. #upTo) (rtrRows c)) everything
+                pure (idx', Map.keysSet (idx ^. #buckets) <> Map.keysSet (idx' ^. #buckets))
+        pure (fst r, r)
+  where
+    rtrRows c = [ (k, p) | (k, _, p) <- c ^. #changed ]
+
+-- | What RTR serves, from the buckets of all the TAs
+rtrPayloadsOf :: BucketIndex -> RtrPayloads
+rtrPayloadsOf idx = mkRtrPayloads
+    (toPerTA [ (ta, b ^. #vrps) | (ta, b) <- Map.toList perTa ])
+    (foldMap (^. #bgpSec) perTa)
+    (foldMap (^. #aspas) perTa)
+  where
+    perTa = idx ^. #perTa
+
+-- | The unique VRP counts, per TA and over all of them, for the common metrics
+-- of a version. The main process has all the VRPs, the validation worker only
+-- the ones of the TAs it validates. The unique VRPs of all the TAs are what RTR
+-- serves, and the index counts the ones of every TA when it changes.
+uniqueVrpCountsState :: BucketIndex -> RtrPayloads -> IO ValidationState
+uniqueVrpCountsState idx rtrPayloads = do
+    total <- evaluate $ countUniqueVrps $ rtrPayloads ^. #uniqueVrps
+    pure $ mempty & typed @Metrics . #vrpCounts .~ VrpCounts {
+                totalUnique = Count (fromIntegral total),
+                perTaUnique = MonoidalMap.fromList 
+                    [ (ta, Count (fromIntegral n)) | (ta, n) <- Map.toList $ idx ^. #uniqueCounts ]
+            }
 
 
 killWorkers :: AppContext -> [WorkerInfo] -> IO ()

@@ -172,6 +172,7 @@ library
       RPKI.AppMonadUtil
       RPKI.AppState
       RPKI.AppTypes
+      RPKI.BucketIndex
       RPKI.Config
       RPKI.Cpu
       RPKI.Domain

@@ -3,7 +3,8 @@
 module RPKI.AppState where
     
 import           Effectful
-import           Control.Concurrent.STM    
+import           Control.Concurrent.MVar
+import           Control.Concurrent.STM
 import           Control.DeepSeq
 import           Control.Lens hiding (filtered)
 import           Control.Monad (join)
@@ -21,6 +22,7 @@ import           RPKI.AppMonad
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
 import           RPKI.AppTypes
+import           RPKI.BucketIndex
 import           RPKI.Logging
 import           RPKI.SLURM.SlurmProcessing
 import           RPKI.SLURM.Types
@@ -89,7 +91,12 @@ data AppState = AppState {
         -- Workers whose last run exceeded one of their limits, keyed by
         -- the worker type name and the scope the worker ran in, see
         -- 'workerLimitProblems'.
-        workerLimits :: TVar (Map.Map (Text, VScope) Validations)
+        workerLimits :: TVar (Map.Map (Text, VScope) Validations),
+
+        -- What RTR serves of the buckets of the CAs, see 'RPKI.BucketIndex'.
+        -- Loading it at start-up and bringing it up to date after a validation
+        -- happen one at a time (C2).
+        bucketIndex :: MVar BucketIndex
         
     } deriving stock (Generic)
 
@@ -201,6 +208,7 @@ erikRelayHealthDetails AppState {..} configured = liftIO $ do
 newAppState :: IO AppState
 newAppState = do        
     Now now <- thisInstant
+    bucketIndex <- newMVar emptyBucketIndex
     atomically $ do 
         world       <- newTVar Nothing
         validated   <- newTVar emptyRtrPayloads

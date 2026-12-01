@@ -45,6 +45,8 @@ import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..),
                                                    bucketContentHash)
+import           RPKI.BucketIndex                 (applyBucketChanges, loadBucketIndex)
+import           RPKI.Workflow                    (catchUpBucketIndex)
 import qualified Data.Map.Monoidal.Strict          as MonoidalMap
 import           Data.Tuple.Strict
 import qualified RPKI.Store.SQLite                 as SQLite
@@ -254,6 +256,8 @@ bucketStoreGroup = testGroup "Bucket storage test"
     , dbTestCase "Should refuse the buckets of a TA written by another run since" shouldRefuseStaleBucketWrites
     , dbTestCase "Should refuse buckets of a version that isn't newer" shouldRefuseOlderBucketVersion
     , HU.testCase "Should make versions newer than the latest one" shouldMakeNewerVersions
+    , dbTestCase "Should bring the bucket index up to date over versions it skipped" shouldCatchUpBucketIndex
+    , HU.testCase "Should read all buckets again when the version of the index is pruned" shouldReloadPrunedBucketIndex
     ]
 
 txGroup :: TestTree
@@ -1527,6 +1531,74 @@ shouldKeepBucketVersions io = do
     bucketsAt v2 >>= HU.assertEqual "The second version is still there"
         (Map.fromList [entry v1 a, (b 2 ^. #key, (v2, b 2 ^. #contentHash)), entry v2 c])
     bucketsAt v3 >>= HU.assertEqual "The third version too" (Map.fromList [entry v1 a, entry v2 c])
+
+
+-- | C2: the index of the main process applies what changed after the version
+-- it has, whichever versions it didn't apply on the way.
+shouldCatchUpBucketIndex :: IO DB -> HU.Assertion
+shouldCatchUpBucketIndex io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        v3 = asVersion 300
+        changesSince since = roTx db (\tx -> DB.getBucketChangesSince tx since) >>=
+                                maybe (HU.assertFailure "No changes" >> pure (DB.BucketChanges [] [] Nothing)) pure
+        rows c = [ (k, p) | (k, _, p) <- c ^. #changed ]
+        bucketOf ta n = payloadBucket ta n <$> QC.generate QC.arbitrary
+    seedActiveTaNames db [ripe, apnic]
+
+    [ripe1, ripe2, apnic1] <- sequence [bucketOf ripe 1, bucketOf ripe 2, bucketOf apnic 1]
+    void $ saveTestBuckets db v1 ripe [ripe1, ripe2]
+    void $ saveTestBuckets db v1 apnic [apnic1]
+    atV1 <- changesSince Nothing
+    let index1 = loadBucketIndex (atV1 ^. #upTo) (rows atV1)
+
+    -- v2 changes a bucket, v3 deletes one and adds one; the index skips v2
+    [ripe1', ripe3] <- sequence [bucketOf ripe 1, bucketOf ripe 3]
+    void $ saveTestBuckets db v2 ripe [ripe1', ripe2]
+    void $ saveTestBuckets db v3 ripe [ripe1', ripe3]
+    sinceV1 <- changesSince (Just v1)
+    let (index3, changedTas) = applyBucketChanges (sinceV1 ^. #upTo) (rows sinceV1) (sinceV1 ^. #deleted) index1
+
+    current <- changesSince Nothing
+    HU.assertEqual "The same as loading the current buckets" 
+        (loadBucketIndex (current ^. #upTo) (rows current)) index3
+    HU.assertEqual "Only ripe changed" (Set.singleton ripe) changedTas
+    HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
+
+
+-- | C2: what was deleted after a pruned version may be gone, so an index that
+-- old reads all the current buckets again.
+shouldReloadPrunedBucketIndex :: HU.Assertion
+shouldReloadPrunedBucketIndex =
+    withTestContext $ \appContext -> do
+        db <- readTVarIO $ appContext ^. #database
+        let ripe = TaName "ripe"
+            version n = asVersion (n * 100)
+            save n = do
+                rwTx db $ \tx -> DB.saveValidationVersion tx (version n) (toPerTA [(ripe, mempty)]) mempty
+                bucket <- payloadBucket ripe 1 <$> QC.generate QC.arbitrary
+                void $ saveTestBuckets db (version n) ripe [bucket]
+        seedActiveTaNames db [ripe]
+
+        save 1
+        (index1, _) <- catchUpBucketIndex appContext
+        HU.assertEqual "Loaded at the first version" (Just $ version 1) (index1 ^. #version)
+
+        mapM_ save [2 .. 5]
+        -- Keeps the last two versions
+        void $ rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
+        roTx db (\tx -> DB.getBucketChangesSince tx (Just $ version 1)) >>=
+            HU.assertEqual "What changed after it can't be told" Nothing
+
+        (index5, changedTas) <- catchUpBucketIndex appContext
+        Just current <- roTx db $ \tx -> DB.getBucketChangesSince tx Nothing
+        HU.assertEqual "All the current buckets are read again"
+            (loadBucketIndex (current ^. #upTo) [ (k, p) | (k, _, p) <- current ^. #changed ]) index5
+        HU.assertEqual "Up to the last version" (Just $ version 5) (index5 ^. #version)
+        HU.assertEqual "Ripe changed" (Set.singleton ripe) changedTas
 
 
 -- | C3: a run writes the buckets of a TA as a change from what they were when

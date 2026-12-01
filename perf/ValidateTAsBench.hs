@@ -293,7 +293,7 @@ saveIteration i appContext@AppContext {..} fixedNow tals = do
     now    <- maybe (unNow <$> thisInstant) pure fixedNow
     latest <- DB.roTxT database DB.getLatestVersion
     (vs, _) <- timedRound i $ 
-                runValidation appContext (nextWorldVersion latest now) tals (map getTaName tals)
+                runValidation appContext (nextWorldVersion latest now) tals
     let _ = vs :: ValidationState
     pure ()
 

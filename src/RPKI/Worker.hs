@@ -99,11 +99,10 @@ data WorkerParams = RrdpFetchParams {
                 fqdn         :: FQDN,
                 worldVersion :: WorldVersion
             } |
-            ValidationParams {                 
+            ValidationParams {
                 worldVersion   :: WorldVersion,
-                allTaNames     :: [TaName],
                 talsToValidate :: [TAL]
-            } | 
+            } |
             CacheCleanupParams { 
                 worldVersion :: WorldVersion
             }
