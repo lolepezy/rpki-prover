@@ -30,9 +30,10 @@ import qualified Test.Tasty.QuickCheck             as QC
 
 import           RPKI.AppMonad
 import           RPKI.AppTypes
-import           RPKI.AppState                   (instantToVersion)
+import           RPKI.AppState                   (instantToVersion, nextWorldVersion)
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
+import           RPKI.Resources.Types             (ASN (..))
 import           RPKI.Parse.Parse
 import           RPKI.Reporting
 import           RPKI.Repository
@@ -42,6 +43,10 @@ import           RPKI.Store.Database               (DB(..), Tx(..), roTx, rwTx)
 import qualified RPKI.Store.Database               as DB
 import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
+import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..),
+                                                   bucketContentHash)
+import qualified Data.Map.Monoidal.Strict          as MonoidalMap
+import           Data.Tuple.Strict
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.Types
 import qualified Data.Text.Encoding                as Text
@@ -56,6 +61,7 @@ databaseGroup = testGroup "SQLite storage tests"
     [ objectStoreGroup
     , repositoryStoreGroup
     , versionStoreGroup
+    , bucketStoreGroup
     , txGroup
     , dbGroup
     , erikStoreGroup
@@ -240,6 +246,14 @@ versionStoreGroup = testGroup "Version storage test"
         shouldDeleteOldestVersionsOnceEveryTAHasEnoughRealData
     , dbTestCase "Should not delete anything while a TA never accumulates enough real data"
         shouldNotDeleteVersionsBlockedByLaggingTA
+    ]
+
+bucketStoreGroup :: TestTree
+bucketStoreGroup = testGroup "Bucket storage test"
+    [ dbTestCase "Should keep the buckets of every version and write only what changed" shouldKeepBucketVersions
+    , dbTestCase "Should refuse the buckets of a TA written by another run since" shouldRefuseStaleBucketWrites
+    , dbTestCase "Should refuse buckets of a version that isn't newer" shouldRefuseOlderBucketVersion
+    , HU.testCase "Should make versions newer than the latest one" shouldMakeNewerVersions
     ]
 
 txGroup :: TestTree
@@ -1460,13 +1474,133 @@ shouldNotDeleteVersionsBlockedByLaggingTA io = do
         (worldVersion1 `elem` remaining)
 
 
+-- | §3.5: rows of a version, the changes after a version, and pruning.
+shouldKeepBucketVersions :: IO DB -> HU.Assertion
+shouldKeepBucketVersions io = do
+    db <- io
+    let ripe = TaName "ripe"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        v3 = asVersion 300
+        v4 = asVersion 400
+        a = testBucket ripe 1
+        b = testBucket ripe 2
+        c = testBucket ripe 3
+        rowCount = roTx db $ \(Tx conn) ->
+            sum . map fromOnly <$> SQLite.query_ conn "SELECT COUNT(*) FROM ca_buckets" :: IO Int
+        bucketsAt v = Map.map (\(T2 validFrom h) -> (validFrom, h)) <$> roTx db (\tx -> DB.getBucketHashesAt tx v)
+        entry v bucket = (bucket 1 ^. #key, (v, bucket 1 ^. #contentHash))
+        changesSince v = roTx db $ \tx -> fmap summary <$> DB.getBucketChangesSince tx v
+        summary ch = (Set.fromList [ (k, h) | (k, h, _) <- ch ^. #changed ], ch ^. #deleted, ch ^. #upTo)
+
+    -- Only the buckets of the active TAs are read
+    seedActiveTaNames db [ripe]
+
+    saveTestBuckets db v1 ripe [a 1, b 1] >>= HU.assertEqual "All new" (DB.SavedBuckets 2 0 [])
+    saveTestBuckets db v2 ripe [a 1, b 2, c 1] >>= HU.assertEqual "A changed and a new one" (DB.SavedBuckets 2 1 [])
+    saveTestBuckets db v3 ripe [a 1, c 1] >>= HU.assertEqual "One is gone" (DB.SavedBuckets 0 1 [])
+    saveTestBuckets db v4 ripe [a 1, c 1] >>= HU.assertEqual "Nothing changed" (DB.SavedBuckets 0 0 [])
+    rowCount >>= HU.assertEqual "No row for an unchanged bucket" 4
+
+    bucketsAt v1 >>= HU.assertEqual "The first version" (Map.fromList [entry v1 a, entry v1 b])
+    bucketsAt v2 >>= HU.assertEqual "The second version"
+        (Map.fromList [entry v1 a, (b 2 ^. #key, (v2, b 2 ^. #contentHash)), entry v2 c])
+    bucketsAt v3 >>= HU.assertEqual "The third version" (Map.fromList [entry v1 a, entry v2 c])
+
+    changesSince (Just v1) >>= HU.assertEqual "Changed after the first version"
+        (Just (Set.fromList [(c 1 ^. #key, c 1 ^. #contentHash)], [b 1 ^. #key], Just v4))
+    changesSince (Just v3) >>= HU.assertEqual "Nothing after the last one" (Just (mempty, [], Just v4))
+    changesSince Nothing >>= HU.assertEqual "All the current ones without a version"
+        (Just (Set.fromList [(a 1 ^. #key, a 1 ^. #contentHash), (c 1 ^. #key, c 1 ^. #contentHash)], [], Just v4))
+
+    -- Versions from v2 on are kept, the content of b that v2 replaced isn't needed
+    rwTx db $ \tx -> DB.deleteClosedBuckets tx v2
+    rowCount >>= HU.assertEqual "Only the replaced row is gone" 3
+    bucketsAt v2 >>= HU.assertEqual "The second version is still there"
+        (Map.fromList [entry v1 a, (b 2 ^. #key, (v2, b 2 ^. #contentHash)), entry v2 c])
+    bucketsAt v3 >>= HU.assertEqual "The third version too" (Map.fromList [entry v1 a, entry v2 c])
+
+
+-- | C3: a run writes the buckets of a TA as a change from what they were when
+-- it started. If another run wrote them since, it's left out for that TA.
+shouldRefuseStaleBucketWrites :: IO DB -> HU.Assertion
+shouldRefuseStaleBucketWrites io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        heads = roTx db $ \(Tx conn) ->
+            SQLite.query_ conn "SELECT ta_name, version FROM ta_sync ORDER BY ta_name" :: IO [(Text.Text, WorldVersion)]
+
+    staleBases <- roTx db $ \tx -> DB.getCurrentBucketHashes tx [ripe, apnic]
+    saved1 <- rwTx db $ \tx -> DB.saveBuckets tx v1 $ DB.prepareBucketWrites staleBases $
+                Map.fromList [(ripe, [testBucket ripe 1 1]), (apnic, [testBucket apnic 1 1])]
+    HU.assertEqual "Both are written" (DB.SavedBuckets 2 0 []) saved1
+
+    -- The base of ripe is stale, apnic's is fresh
+    freshBases <- roTx db $ \tx -> DB.getCurrentBucketHashes tx [apnic]
+    saved2 <- rwTx db $ \tx -> DB.saveBuckets tx v2 $ DB.prepareBucketWrites (freshBases <> staleBases) $
+                Map.fromList [(ripe, [testBucket ripe 1 2]), (apnic, [testBucket apnic 1 2])]
+    HU.assertEqual "Ripe is refused, apnic is written" (DB.SavedBuckets 1 1 [ripe]) saved2
+    heads >>= HU.assertEqual "Only apnic moves on" [("apnic", v2), ("ripe", v1)]
+
+
+shouldRefuseOlderBucketVersion :: IO DB -> HU.Assertion
+shouldRefuseOlderBucketVersion io = do
+    db <- io
+    let ripe = TaName "ripe"
+    saveTestBuckets db (asVersion 200) ripe [testBucket ripe 1 1] >>=
+        HU.assertEqual "Written" (DB.SavedBuckets 1 0 [])
+    saveTestBuckets db (asVersion 100) ripe [testBucket ripe 1 2] >>=
+        HU.assertEqual "An older version is refused" (DB.SavedBuckets 0 0 [ripe])
+    saveTestBuckets db (asVersion 200) ripe [testBucket ripe 1 2] >>=
+        HU.assertEqual "The same one too" (DB.SavedBuckets 0 0 [ripe])
+
+
+-- | C3: a clock that is behind doesn't give an older version
+shouldMakeNewerVersions :: HU.Assertion
+shouldMakeNewerVersions = do
+    HU.assertEqual "The clock without a version" (asVersion 500) (nextWorldVersion Nothing (Instant 500))
+    HU.assertEqual "The clock ahead of the latest version"
+        (asVersion 500) (nextWorldVersion (Just $ asVersion 400) (Instant 500))
+    HU.assertEqual "The clock behind the latest version"
+        (asVersion 1001) (nextWorldVersion (Just $ asVersion 1000) (Instant 500))
+
+
+-- | A bucket with the n-th SKI and a ROA that depends on `content`
+testBucket :: TaName -> Int -> Int64 -> CaBucket
+testBucket taName n content = payloadBucket taName n $
+    mempty & #roas .~ Roas (MonoidalMap.singleton (ObjectKey $ asKey content) (VrpsPerAs (ASN 64496) [] []))
+
+payloadBucket :: TaName -> Int -> Payloads -> CaBucket
+payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash bucket
+  where
+    bucket = CaBucket {
+        key         = BucketKey taName (SKI $ mkKI $ BS.replicate 20 (fromIntegral n)),
+        entry       = CaEntry (ObjectKey $ asKey $ fromIntegral n) Nothing 1 (newScopes "test") Nothing False,
+        manifest    = Nothing,
+        payloads    = payloads,
+        state       = mempty,
+        pps         = BucketPPs mempty mempty 0,
+        nextChange  = mempty,
+        objectCount = 1,
+        contentHash = Hash mempty
+    }
+
+saveTestBuckets :: DB -> WorldVersion -> TaName -> [CaBucket] -> IO DB.SavedBuckets
+saveTestBuckets db version taName buckets = do
+    bases <- roTx db $ \tx -> DB.getCurrentBucketHashes tx [taName]
+    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $ Map.singleton taName buckets
+
+
 newVersions :: Int -> IO [WorldVersion]
 newVersions n = forM [1 .. n] $ \i -> do
     when (i > 1) $ threadDelay 10_000
     newVersion
 
 
-generatePerTa :: (QC.Arbitrary a, QC.Arbitrary b) => [TaName] -> QC.Gen (PerTA (a, b))
+generatePerTa :: [TaName] -> QC.Gen (PerTA (Payloads, ValidationState))
 generatePerTa taNames = do
     perTaMap <- QC.vectorOf (length taNames) $ do
         payloads <- QC.arbitrary

@@ -42,6 +42,9 @@ module RPKI.Store.Database (
     getValidationOutcomes,
     getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps, getSpls,
     saveValidationVersion, deleteValidationVersion,
+    BucketBase(..), BucketWrites(..), SavedBuckets(..),
+    getCurrentBucketHashes, prepareBucketWrites, saveBuckets,
+    BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
     getPublicationPoints, getRepository,
@@ -117,6 +120,7 @@ import           RPKI.Store.SQLite            (Tx(..), SqliteDB(..), TxMode(..),
 import qualified RPKI.Store.SQLite            as SQLite
 import           RPKI.Store.Types
 import           RPKI.Validation.Types
+import           RPKI.Validation.TopDown.Bucket
 
 import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest)
 import           RPKI.AppMonad
@@ -162,7 +166,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 70
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1108,6 +1112,190 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
             , Just $ serialiseCompressed gbrs
             )
 
+-- ---------------------------------------------------------------------------
+-- CA buckets, see RPKI.Validation.TopDown.Bucket and PER-CA-REVALIDATION.md §3.5
+-- ---------------------------------------------------------------------------
+
+-- | The current buckets of a TA, as a run reads them at its start, so that 
+-- it writes only what it changes.
+data BucketBase = BucketBase {
+        -- | The last version that wrote the buckets of the TA, its head (C3)
+        headVersion :: Maybe WorldVersion,
+        hashes      :: Map.Map SKI Hash
+    }
+    deriving stock (Show, Eq, Generic)
+
+-- | What a run writes for a TA, worked out against its base
+data BucketWrites = BucketWrites {
+        base    :: Maybe WorldVersion,
+        -- | New buckets and the ones with different content
+        changed :: [CaBucket],
+        -- | Buckets that the run didn't produce. A run validates the whole TA, 
+        -- so they're gone.
+        deleted :: [SKI]
+    }
+    deriving stock (Show, Eq, Generic)
+
+data SavedBuckets = SavedBuckets {
+        written :: Int,
+        closed  :: Int,
+        -- | TAs whose buckets someone else wrote since the run read them (C3)
+        refused :: [TaName]
+    }
+    deriving stock (Show, Eq, Generic)
+
+instance Semigroup SavedBuckets where
+    SavedBuckets w1 c1 r1 <> SavedBuckets w2 c2 r2 = SavedBuckets (w1 + w2) (c1 + c2) (r1 <> r2)
+
+instance Monoid SavedBuckets where
+    mempty = SavedBuckets 0 0 []
+
+-- | Read in one transaction, so that the hashes are the ones the head wrote
+getCurrentBucketHashes :: MonadIO m => Tx mode -> [TaName] -> m (Map.Map TaName BucketBase)
+getCurrentBucketHashes (Tx conn) taNames = liftIO $
+    fmap Map.fromList $ forM taNames $ \taName -> do
+        heads <- query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only $ unTaName taName)
+        rows  <- query conn
+                    "SELECT ski, content_hash FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL"
+                    (Only $ unTaName taName)
+        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList rows))
+
+-- | Done before the write transaction. An unchanged bucket isn't written (§3.5).
+prepareBucketWrites :: Map.Map TaName BucketBase -> Map.Map TaName [CaBucket] -> Map.Map TaName BucketWrites
+prepareBucketWrites bases = Map.mapWithKey $ \taName buckets -> let
+        BucketBase {..} = Map.findWithDefault (BucketBase Nothing mempty) taName bases
+        changed = [ b | b <- buckets, Map.lookup (b ^. #key . #ski) hashes /= Just (b ^. #contentHash) ]
+        produced = Set.fromList [ b ^. #key . #ski | b <- buckets ]
+        deleted = filter (`Set.notMember` produced) $ Map.keys hashes
+    in BucketWrites headVersion changed deleted
+
+-- | Write the buckets of a version, in the transaction that saves the version.
+--
+-- C3: the writes of a TA were worked out against its buckets as they were when
+-- the run started. If another run wrote them since, or the version isn't newer 
+-- than the one that did, the TA is left out.
+saveBuckets :: MonadIO m => Tx 'RW -> WorldVersion -> Map.Map TaName BucketWrites -> m SavedBuckets
+saveBuckets (Tx conn) version writes = liftIO $
+    fmap mconcat $ forM (Map.toList writes) $ \(taName@(TaName ta), BucketWrites {..}) -> do
+        headVersion <- fmap fromOnly . listToMaybe <$>
+                        query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only ta)
+        if headVersion /= base || maybe False (>= version) headVersion
+            then pure $ SavedBuckets 0 0 [taName]
+            else do
+                replaced <- forM changed $ \bucket -> do
+                    n <- closeRow ta (bucket ^. #key . #ski)
+                    insert ta bucket
+                    pure n
+                gone <- forM deleted $ closeRow ta
+                execute conn "INSERT OR REPLACE INTO ta_sync (ta_name, version) VALUES (?, ?)" (ta, version)
+                pure $ SavedBuckets (length changed) (sum replaced + sum gone) []
+  where
+    closeRow ta ski = do
+        execute conn
+            "UPDATE ca_buckets SET valid_to = ? WHERE ta_name = ? AND ski = ? AND valid_to IS NULL"
+            (version, ta, ski)
+        changes conn
+
+    insert ta CaBucket {..} = do
+        let CaEntry {..} = entry
+        let nonEmpty a = if a == mempty then Nothing else Just $ serialiseCompressed a
+        executeNamed conn
+            [sql|
+                INSERT INTO ca_buckets
+                    (ta_name, ski, valid_from, valid_to, parent_ski, cert_key, mft_key, crl_key,
+                     entry, next_change, object_count, content_hash,
+                     roas, aspas, spls, bgps, gbrs, state, pps)
+                VALUES (:ta_name, :ski, :valid_from, NULL, :parent_ski, :cert_key, :mft_key, :crl_key,
+                        :entry, :next_change, :object_count, :content_hash,
+                        :roas, :aspas, :spls, :bgps, :gbrs, :state, :pps)
+            |]
+            [ ":ta_name"      := ta
+            , ":ski"          := key ^. #ski
+            , ":valid_from"   := version
+            , ":parent_ski"   := parentSki
+            , ":cert_key"     := certKey
+            , ":mft_key"      := fmap (\(T2 m _) -> m) manifest
+            , ":crl_key"      := fmap (\(T2 _ c) -> c) manifest
+            , ":entry"        := serialiseCompressed entry
+            , ":next_change"  := let EarliestValidityChange (Instant t) = nextChange in t
+            , ":object_count" := objectCount
+            , ":content_hash" := contentHash
+            , ":roas"         := nonEmpty (payloads ^. #roas)
+            , ":aspas"        := nonEmpty (payloads ^. #aspas)
+            , ":spls"         := nonEmpty (payloads ^. #spls)
+            , ":bgps"         := nonEmpty (payloads ^. #bgpCerts)
+            , ":gbrs"         := nonEmpty (payloads ^. #gbrs)
+            , ":state"        := nonEmpty state
+            , ":pps"          := serialiseCompressed pps
+            ]
+
+-- | The buckets of a version, with the version that produced their content
+getBucketHashesAt :: MonadIO m => Tx mode -> WorldVersion -> m (Map.Map BucketKey (T2 WorldVersion Hash))
+getBucketHashesAt (Tx conn) version = liftIO $ do
+    rows <- query conn
+        [sql|
+            SELECT ta_name, ski, valid_from, content_hash FROM ca_buckets
+            WHERE valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
+        |] (version, version)
+    pure $ Map.fromList [ (BucketKey (TaName ta) ski, T2 validFrom hash) | (ta, ski, validFrom, hash) <- rows ]
+
+-- | What changed in the buckets of the active TAs after a version (§3.6, C2).
+data BucketChanges = BucketChanges {
+        -- | Current buckets with content newer than the version, with the 
+        -- payloads that RTR serves (ROAs, ASPAs and BGPsec certificates)
+        changed :: [(BucketKey, Hash, Payloads)],
+        -- | Buckets deleted after it
+        deleted :: [BucketKey],
+        -- | The version all this is up to: the last one that wrote buckets
+        upTo    :: Maybe WorldVersion
+    }
+    deriving stock (Show, Eq, Generic)
+
+-- | All the current buckets if there's no version yet. Nothing if the version
+-- is older than the oldest one kept: the rows that tell what was deleted after
+-- it may be pruned, and everything is to be read again.
+getBucketChangesSince :: MonadIO m => Tx mode -> Maybe WorldVersion -> m (Maybe BucketChanges)
+getBucketChangesSince (Tx conn) since = liftIO $ do
+    oldestKept <- listToMaybe . mapMaybe fromOnly <$>
+                    query_ conn "SELECT MIN(version) FROM validation_outcomes"
+    case since of
+        Just version | maybe False (version <) oldestKept -> pure Nothing
+        _ -> do
+            upTo <- listToMaybe . mapMaybe fromOnly <$> query_ conn "SELECT MAX(version) FROM ta_sync"
+            changed <- queryNamed conn
+                [sql|
+                    SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps FROM ca_buckets b
+                    JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                    WHERE b.valid_to IS NULL AND b.valid_from > :since
+                |] [":since" := fromMaybe (asVersion minBound) since]
+            deleted <- case since of
+                Nothing      -> pure []
+                Just version -> query conn
+                    [sql|
+                        SELECT DISTINCT b.ta_name, b.ski FROM ca_buckets b
+                        JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                        WHERE b.valid_to > ?
+                          AND NOT EXISTS (SELECT 1 FROM ca_buckets c
+                                          WHERE c.ta_name = b.ta_name AND c.ski = b.ski AND c.valid_to IS NULL)
+                    |] (Only version)
+            let payloads :: Maybe BS.ByteString -> Maybe BS.ByteString -> Maybe BS.ByteString -> Payloads
+                payloads roas aspas bgps = (mempty :: Payloads)
+                    & #roas     .~ maybe mempty deserialiseCompressed roas
+                    & #aspas    .~ maybe mempty deserialiseCompressed aspas
+                    & #bgpCerts .~ maybe mempty deserialiseCompressed bgps
+            pure $ Just BucketChanges {
+                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps)
+                          | (ta, ski, hash, roas, aspas, bgps) <- changed ],
+                deleted = [ BucketKey (TaName ta) ski | (ta, ski) <- deleted ],
+                upTo    = upTo
+            }
+
+-- | Delete the bucket rows that no version after `version` needs
+deleteClosedBuckets :: MonadIO m => Tx 'RW -> WorldVersion -> m ()
+deleteClosedBuckets (Tx conn) version = liftIO $
+    execute conn "DELETE FROM ca_buckets WHERE valid_to IS NOT NULL AND valid_to <= ?" (Only version)
+
+
 deleteValidationVersion :: MonadIO m => Tx 'RW -> WorldVersion -> m ()
 deleteValidationVersion (Tx conn) worldVersion = liftIO $ do
         execute conn "DELETE FROM validation_outcomes WHERE version = ?"
@@ -1535,6 +1723,9 @@ deleteOldestVersionsIfNeeded tx@(Tx conn) versionNumberToKeep =
                     versionsToDelete = filter (< cutoff) versions
 
                 forM_ versionsToDelete $ deleteValidationVersion tx
+                -- Versions from the cutoff on stay, they don't need what was
+                -- replaced at or before it
+                deleteClosedBuckets tx cutoff
                 pure versionsToDelete
             _ -> pure []
 
@@ -1553,6 +1744,10 @@ deleteStaleContent db DeletionCriteria{..} =
     deleteOldVersions tx = do
         toDelete <- filter versionIsTooOld <$> versionsBackwards tx
         forM_ toDelete $ deleteValidationVersion tx
+        -- They're the oldest ones, the versions after them don't need what 
+        -- was replaced up to the newest of them
+        -- (they come newest first)
+        forM_ (listToMaybe toDelete) $ deleteClosedBuckets tx
         pure $ length toDelete
 
     -- Streamed on purpose: the objects table has ~a million rows, and

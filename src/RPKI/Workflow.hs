@@ -162,7 +162,8 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         -- `retried` are the TAs that this run validates again after a run that failed
         triggeredValidationLoop run retried = do 
             talsToValidate <- waitForTasToValidate            
-            worldVersion   <- newWorldVersion            
+            latestVersion  <- DB.roTxT database DB.getLatestVersion
+            worldVersion   <- newWorldVersionAfter latestVersion
             validated      <- validateTAs workflowShared worldVersion talsToValidate
 
             -- A run that failed loses what asked for its TAs, so they are asked
@@ -591,13 +592,25 @@ runValidation :: AppContext
             -> [TAL]
             -> [TaName]
             -> IO (ValidationState, Map TaName TaValidationResult)
-runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames = do           
+runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames = do
+
+    -- C3: the buckets of the TAs as they are before the run, it writes what
+    -- it changes in them
+    bucketBases <- DB.roTxT database $ \tx ->
+                    DB.getCurrentBucketHashes tx (map getTaName talsToValidate)
 
     results <- validateMultipleTAs appContext worldVersion talsToValidate
 
-    -- Save all the results into the database. SLURM is not read here, the 
+    -- Hashing every bucket is done before the write transaction. A TA that
+    -- didn't finish has only some of its buckets, the stored ones stay.
+    (bucketWrites, hashElapsed) <- timedMS $ do
+        let writes = DB.prepareBucketWrites bucketBases $ Map.mapMaybe (^. #buckets) results
+        void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
+        pure writes
+
+    -- Save all the results into the database. SLURM is not read here, the
     -- main process applies it after re-reading the payloads.
-    ((deleted, updatedValidation), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
+    ((deleted, updatedValidation, savedBuckets), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
 
         let results' = addVersionPerTA results
         updatedValidation <- addUniqueVrpCountsToMetrics tx results'
@@ -609,6 +622,8 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
         DB.saveValidationVersion tx worldVersion
             resultsToSave updatedValidation
 
+        savedBuckets <- DB.saveBuckets tx worldVersion bucketWrites
+
         -- We want to keep not more than certain number of latest versions in the DB,
         -- so after adding one, check if the oldest one(s) should be deleted.
         deleted <- DB.deleteOldestVersionsIfNeeded tx (config ^. #versionNumberToKeep)
@@ -617,12 +632,18 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
 
         forceSnapshotForReferencialIssues tx $ foldMap (^. #snapshotCandidates) results
 
-        pure (deleted, validations)
+        pure (deleted, validations, savedBuckets)
 
     let deletedStr = case deleted of
             [] -> "none"
             _  -> show deleted
     logDebug logger [i|Saved payloads for the version #{worldVersion}, deleted #{deletedStr} oldest version(s) in #{elapsed}ms.|]
+    let DB.SavedBuckets { written = bucketsWritten, closed = bucketsClosed, refused = bucketsRefused } = savedBuckets
+    logDebug logger $ [i|Buckets: #{bucketsWritten} written, #{bucketsClosed} replaced or deleted, |] <>
+                      [i|hashed in #{hashElapsed}ms.|]
+    unless (null bucketsRefused) $
+        logError logger $ [i|The buckets of #{bucketsRefused} were written by another run since this one |] <>
+                          [i|started, they are left as they are.|]
 
     pure (updatedValidation, 
         Map.map (\r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)

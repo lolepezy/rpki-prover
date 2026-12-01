@@ -240,6 +240,18 @@ workerLimitProblems AppState {..} = do
 newWorldVersion :: IO WorldVersion
 newWorldVersion = instantToVersion . unNow <$> thisInstant        
 
+-- | A version after the latest one, even if the clock is behind it, e.g. it
+-- stepped back after a reboot. Stored buckets are valid in intervals of 
+-- versions, so versions of validations must only increase (C3).
+newWorldVersionAfter :: Maybe WorldVersion -> IO WorldVersion
+newWorldVersionAfter latest = nextWorldVersion latest . unNow <$> thisInstant
+
+nextWorldVersion :: Maybe WorldVersion -> Instant -> WorldVersion
+nextWorldVersion latest now = 
+    case latest of 
+        Nothing -> instantToVersion now
+        Just v  -> max (instantToVersion now) (asVersion $ versionToInt v + 1)
+
 completeVersion :: AppState -> WorldVersion -> RtrPayloads -> Maybe Slurm -> STM RtrPayloads
 completeVersion AppState {..} worldVersion rtrPayloads slurm = do 
     writeTVar world $! Just $! worldVersion
