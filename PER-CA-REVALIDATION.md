@@ -867,17 +867,38 @@ with the same TALs and options and its own root. Record:
 
 ### 7.5 Results
 
-| | B0, Mac, master, 18–19 Nov | B0, Linux | Phase 2 | Phase 4 | Phase 5.2 |
+| | B0, Mac, master, 18–19 Nov | B0, Linux, master, 30 Nov–1 Dec | Phase 2 | Phase 4 | Phase 5.2 |
 |---|---|---|---|---|---|
-| Validation CPU, s/h | 116 | | | | |
-| Validation runs/h | 40.4 | | | | |
-| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | | | | |
-| Fixed cost per worker run (F) | ~0.6 s | | | | |
-| Worker max heap, RIPE-only run | 472 MB | | | | |
-| Main process CPU, s/h | | | | | |
-| Main process RSS | | | | | |
-| Bytes written per version | `roas` alone: RIPE 2.6 MB, ARIN 3.4 MB, APNIC 2.0 MB | | | | |
-| Main process time to apply a version | | | | | |
+| Validation CPU, s/h | 116 | 209 | | | |
+| Validation runs/h | 40.4 | 49.1 | | | |
+| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | 4.5 s / 4.2 s | | | |
+| Fixed cost per worker run (F) | ~0.6 s | ~0.6 s wall, ~1.0 s CPU (see below) | | | |
+| Worker max heap, RIPE-only run | 472 MB | 469 MB | | | |
+| Main process CPU, s/h | | 30.5 (9.6-day average) | | | |
+| Main process RSS | | 425 MB | | | |
+| Bytes written per version | `roas` alone: RIPE 2.6 MB, ARIN 3.4 MB, APNIC 2.0 MB | `roas` alone: RIPE 2.4 MB, ARIN 2.7 MB, APNIC 1.85 MB, LACNIC 0.5 MB, AFRINIC 0.26 MB | | | |
+| Main process time to apply a version | | 340–440 ms (`Re-read payloads`) | | | |
+
+How the Linux B0 was measured (2026-12-01):
+- **Live:** the long-running instance in `~/tmp/rpki/master` (0.11.1, one PR before
+  `a8ffe373`, started 21 Nov, `--cpu-count 8`), `worker-cpu.py` over 30 Nov 14:00 to
+  1 Dec 14:00 UTC. Other instances ran on the same 16-thread Ryzen 7 3700X, so expect
+  noise. Main process CPU is utime+stime over its 9.6 days; RSS is a sample.
+- **F, from the worker's own log lines,** medians of 154 AFRINIC-only workers (771 ms
+  wall, 1,115 ms CPU): spawn 6 ms, before validation (publication points,
+  multi-location keys, TA certificate) 101 ms, AFRINIC's validation 90 ms,
+  `markAsValidated` 259 ms, the version transaction with the unique VRP counts 315 ms,
+  the reply 41 ms. The same fixed steps take 100, 260–400, 315–440 and 40–150 ms in
+  the other single-TA workers. The Mac model's F of 0.6 s CPU understates Linux, where
+  workers run with `-N8 -A24m` and parallel GC.
+- **Fetch decisions** over the same 24 h: 1,007 fetches asked for revalidation, 2,880
+  didn't. Of the 1,007, 981 had manifests with the `Revalidate` verdict (835 of them
+  with other new objects too), 25 were `ManyManifests` and 1 had new objects without a
+  manifest to explain them.
+- **Offline,** `validate-tas-bench` over a copy of the master cache of 1 Dec 14:11
+  (`~/tmp/rpki/per-ca-validation/bench`), `--now` fixed, `+RTS -N8`, medians of rounds
+  2–3 of 3 repetitions: all TAs 2.45 s wall / 12.7 s CPU, RIPE 1.09 s / 4.4 s, ARIN
+  1.24 s / 4.4 s, APNIC 0.86 s / 3.2 s, AFRINIC 0.51 s / 1.1 s.
 
 Proposed targets, for the maintainer to confirm:
 - **Phases 1 and 2:** validation CPU no more than 5% above B0, and unchanged rounds
