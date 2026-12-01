@@ -615,8 +615,9 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
         let results' = addVersionPerTA results
         updatedValidation <- addUniqueVrpCountsToMetrics tx results'
 
+        -- The validations of the TAs, their payloads are in the buckets
         let resultsToSave = toPerTA
-                $ map (\(ta, r) -> (ta, (r ^. typed, r ^. typed)))
+                $ map (\(ta, r) -> (ta, r ^. #topDownValidations))
                 $ Map.toList results'
 
         DB.saveValidationVersion tx worldVersion
@@ -628,7 +629,7 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
         -- so after adding one, check if the oldest one(s) should be deleted.
         deleted <- DB.deleteOldestVersionsIfNeeded tx (config ^. #versionNumberToKeep)
 
-        let validations = updatedValidation <> snd (allTAs resultsToSave)
+        let validations = updatedValidation <> allTAs resultsToSave
 
         forceSnapshotForReferencialIssues tx $ foldMap (^. #snapshotCandidates) results
 

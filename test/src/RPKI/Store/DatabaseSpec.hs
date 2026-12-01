@@ -1088,7 +1088,7 @@ shouldSaveAndGetValidationVersion io = do
         taCount <- QC.choose (1, length taNames)
         let selectedTAs = take taCount taNames
         perTaMap <- QC.vectorOf taCount $ do
-            payloads <- QC.arbitrary
+            payloads <- QC.arbitrary @Payloads
             validationState <- QC.arbitrary
             pure (payloads, validationState)
         pure $ toPerTA $ zip selectedTAs perTaMap
@@ -1096,7 +1096,7 @@ shouldSaveAndGetValidationVersion io = do
     commonVS <- QC.generate QC.arbitrary
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion perTaResults commonVS
+        DB.saveValidationVersion tx worldVersion (snd <$> perTaResults) commonVS
 
     storedValidations <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion
     storedMetrics <- roTx db $ \tx -> DB.getMetricsPerTA tx worldVersion
@@ -1178,15 +1178,15 @@ shouldSaveAndGetValidationVersionFilledWithPastData io = do
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion2 perTa2 commonVS
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) commonVS
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion3 perTa3 commonVS
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) commonVS
 
     v1 <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion1
     v2 <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion2
@@ -1231,14 +1231,18 @@ shouldReadValidationOutcomePayloadQueries io = do
     commonVS2 <- QC.generate QC.arbitrary
     commonVS3 <- QC.generate QC.arbitrary
 
+    -- The payloads of every version are in buckets, one per TA here
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS1
+    saveTestPayloads db worldVersion1 (fst <$> perTa1)
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion2 perTa2 commonVS2
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) commonVS2
+    saveTestPayloads db worldVersion2 (fst <$> perTa2)
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion3 perTa3 commonVS3
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) commonVS3
+    saveTestPayloads db worldVersion3 (fst <$> perTa3)
 
     ripeV2 <- expectJust "Missing ripe data in version 2 fixture" (getForTA perTa2 ripe)
     apnicV1 <- expectJust "Missing apnic data in version 1 fixture" (getForTA perTa1 apnic)
@@ -1284,8 +1288,11 @@ shouldReadValidationOutcomePayloadQueries io = do
         roTx db $ \tx -> DB.getValidationOutcomes tx worldVersion3
     latestVersionsAll <- roTx db $ \tx -> DB.getLatestVersions tx
 
-    HU.assertEqual "ROAs should be selected from latest available rows per TA" expectedRoasV3 storedRoasV3
-    HU.assertEqual "VRPs should be derived from latest ROAs per TA" expectedVrpsV3 storedVrpsV3
+    -- A TA without any ROAs has no row with them
+    HU.assertEqual "ROAs should be selected from latest available rows per TA" 
+        (withoutEmpty expectedRoasV3) (withoutEmpty storedRoasV3)
+    HU.assertEqual "VRPs should be derived from latest ROAs per TA" 
+        (withoutEmpty expectedVrpsV3) (withoutEmpty storedVrpsV3)
     HU.assertEqual "VRPs for ripe should come from version 2" (toVrps $ roas $ fst ripeV2) storedVrpsRipeV3
     HU.assertEqual "VRPs for apnic should fallback to version 1" (toVrps $ roas $ fst apnicV1) storedVrpsApnicV3
     HU.assertEqual "VRPs for afrinic should come from version 3" (toVrps $ roas $ fst afrinicV3) storedVrpsAfrinicV3
@@ -1330,7 +1337,8 @@ shouldReadValidationOutcomePayloadQueries io = do
     filteredLatest <- roTx db $ \tx -> DB.getLatestVersions tx
     vrpsApnicInactive <- roTx db $ \tx -> DB.getVrpsForTA tx worldVersion3 apnic
 
-    HU.assertEqual "Inactive TA must be excluded from ROAs" expectedRoasActive filteredRoas
+    HU.assertEqual "Inactive TA must be excluded from ROAs" 
+        (withoutEmpty expectedRoasActive) (withoutEmpty filteredRoas)
     HU.assertEqual "Inactive TA must be excluded from validations" expectedValidationsActive filteredValidations
     HU.assertEqual "Inactive TA must be excluded from metrics" expectedMetricsActive filteredMetrics
     HU.assertEqual "Inactive TA must be excluded from validation outcomes" expectedOutcomesActive filteredOutcomes
@@ -1353,15 +1361,15 @@ shouldOrderAndLinkVersions io = do
     rwTx db $ \tx -> do
         common1 <- QC.generate QC.arbitrary
         perTa1  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion1 perTa1 common1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) common1
 
         common2 <- QC.generate QC.arbitrary
         perTa2  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion2 perTa2 common2
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) common2
 
         common3 <- QC.generate QC.arbitrary
         perTa3  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion3 perTa3 common3
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) common3
 
     versions <- roTx db $ \tx -> DB.versionsBackwards tx
     HU.assertEqual "Expected 3 stored versions" 3 (length versions)
@@ -1391,7 +1399,7 @@ shouldDeleteValidationVersionData io = do
     let slurm = mempty
 
     rwTx db $ \tx -> do
-        DB.saveValidationVersion tx worldVersion perTa commonVS
+        DB.saveValidationVersion tx worldVersion (snd <$> perTa) commonVS
         DB.saveSlurm tx worldVersion slurm
 
     -- sanity check before delete
@@ -1427,7 +1435,7 @@ shouldDeleteOldestVersionsOnceEveryTAHasEnoughRealData io = do
     forM_ versions $ \wv -> rwTx db $ \tx -> do
         perTa <- QC.generate $ generatePerTa taNames
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx wv perTa commonVS
+        DB.saveValidationVersion tx wv (snd <$> perTa) commonVS
 
     deleted <- rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
 
@@ -1458,12 +1466,12 @@ shouldNotDeleteVersionsBlockedByLaggingTA io = do
     rwTx db $ \tx -> do
         perTa1 <- QC.generate $ generatePerTa taNames
         commonVS1 <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS1
 
     forM_ (drop 1 versions) $ \wv -> rwTx db $ \tx -> do
         perTa <- QC.generate $ generatePerTa [ripe]
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx wv perTa commonVS
+        DB.saveValidationVersion tx wv (snd <$> perTa) commonVS
 
     deleted <- rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
 
@@ -1572,6 +1580,17 @@ shouldMakeNewerVersions = do
 testBucket :: TaName -> Int -> Int64 -> CaBucket
 testBucket taName n content = payloadBucket taName n $
     mempty & #roas .~ Roas (MonoidalMap.singleton (ObjectKey $ asKey content) (VrpsPerAs (ASN 64496) [] []))
+
+-- | The payloads of TAs, each in a bucket of its own
+saveTestPayloads :: DB -> WorldVersion -> PerTA Payloads -> IO ()
+saveTestPayloads db version payloads = do
+    let taNames = map fst $ perTA payloads
+    bases <- roTx db $ \tx -> DB.getCurrentBucketHashes tx taNames
+    void $ rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $
+        Map.fromList [ (taName, [payloadBucket taName 1 p]) | (taName, p) <- perTA payloads ]
+
+withoutEmpty :: (Eq a, Monoid a) => PerTA a -> PerTA a
+withoutEmpty (PerTA m) = PerTA $ MonoidalMap.filter (/= mempty) m
 
 payloadBucket :: TaName -> Int -> Payloads -> CaBucket
 payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash bucket

@@ -618,11 +618,6 @@ schemaDDL =
                     version     INTEGER NOT NULL,
                     validations BLOB,
                     metrics     BLOB,
-                    roas        BLOB,
-                    spls        BLOB,
-                    aspa        BLOB,
-                    bgps        BLOB,
-                    gbrs        BLOB,
                     PRIMARY KEY (ta_name, version)
             )
         |]

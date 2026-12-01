@@ -166,7 +166,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 70
+currentDatabaseVersion = 71
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1000,9 +1000,6 @@ getLatestPerTA (Tx conn) column version = liftIO $
         (latestOutcomeQuery EveryActiveTA [column])
         [":version" := version]
 
--- | Same as `getLatestPerTA`, with the per-TA values merged into one.
-getLatestAcrossTAs :: (MonadIO m, AsStorable a, Monoid a) => Tx mode -> Text -> WorldVersion -> m a
-getLatestAcrossTAs tx column version = allTAs <$> getLatestPerTA tx column version
 
 getValidationsPerTA :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Validations)
 getValidationsPerTA tx = getLatestPerTA tx "validations"
@@ -1047,69 +1044,69 @@ getValidationOutcomes (Tx conn) version = liftIO $ do
             ]
     pure (commonV, commonM, perTa)
 
+-- Payloads are in the buckets of the CAs (§3.5): the ones of a version are the
+-- rows with valid_from <= V AND (valid_to IS NULL OR valid_to > V).
+
 getVrps :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Vrps)
 getVrps tx version = fmap toVrps <$> getRoas tx version
 
 getVrpsForTA :: MonadIO m => Tx mode -> WorldVersion -> TaName -> m Vrps
-getVrpsForTA (Tx conn) version taName = liftIO $ do
-    rows <- queryNamed conn
-        (latestOutcomeQuery OneActiveTA ["roas"])
-        [":ta_name" := unTaName taName, ":version" := version]
-    pure $ toVrps $ maybe mempty (deserialiseCompressed . fromOnly) (listToMaybe rows)
+getVrpsForTA (Tx conn) version taName = liftIO $
+    toVrps . mergedRoas . map snd <$> bucketPayloadsAt conn "roas" (Just taName) version
 
 getRoas :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Roas)
-getRoas tx = getLatestPerTA tx "roas"
+getRoas (Tx conn) version = liftIO $ do
+    rows <- bucketPayloadsAt conn "roas" Nothing version
+    pure $ toPerTA $ Map.toList $ Map.map mergedRoas $
+        Map.fromListWith (<>) [ (taName, [roas]) | (taName, roas) <- rows ]
 
 getAspas :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set Aspa))
-getAspas tx version = Just <$> getLatestAcrossTAs tx "aspa" version
+getAspas (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "aspas" Nothing version
 
 getGbrs :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set (T2 Hash Gbr)))
-getGbrs tx version = Just <$> getLatestAcrossTAs tx "gbrs" version
+getGbrs (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "gbrs" Nothing version
 
 getBgps :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set BGPSecPayload))
-getBgps tx version = Just <$> getLatestAcrossTAs tx "bgps" version
+getBgps (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "bgps" Nothing version
 
 getSpls :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set SplN))
-getSpls tx version = Just <$> getLatestAcrossTAs tx "spls" version
+getSpls (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "spls" Nothing version
 
+-- | A payload column of the buckets of a version, of the active TAs or of one of them
+bucketPayloadsAt :: AsStorable a => SQLite.CachedConn -> Text -> Maybe TaName -> WorldVersion -> IO [(TaName, a)]
+bucketPayloadsAt conn column taName version = do
+    rows <- queryNamed conn
+        (fromString $ Text.unpack $ Text.unlines $
+            [ "SELECT b.ta_name, b." <> column <> " FROM ca_buckets b"
+            , "JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1"
+            , "WHERE b.valid_from <= :version AND (b.valid_to IS NULL OR b.valid_to > :version)"
+            , "  AND b." <> column <> " IS NOT NULL"
+            ] <> [ "  AND b.ta_name = :ta_name" | Just _ <- [taName] ])
+        ([":version" := version] <> [ ":ta_name" := unTaName t | Just t <- [taName] ])
+    pure [ (TaName ta, deserialiseCompressed bs) | (ta, bs) <- rows ]
+
+-- | The validations and metrics of a version. Its payloads are in buckets.
 saveValidationVersion :: MonadIO m
                       => Tx 'RW
                       -> WorldVersion
-                      -> PerTA (Payloads, ValidationState)
+                      -> PerTA ValidationState
                       -> ValidationState
                       -> m ()
 saveValidationVersion (Tx conn) validatedBy results commonVS =
     liftIO $ do
     execute conn "DELETE FROM validation_outcomes WHERE version = ?" (Only validatedBy)
 
-    execute conn
-        [sql|
-            INSERT OR REPLACE INTO validation_outcomes
-                (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-            VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
-        |]
-        ( Nothing :: Maybe Text
-        , validatedBy
-        , Just $ serialiseCompressed (commonVS ^. typed @Validations)
-        , Just $ serialiseCompressed (commonVS ^. typed @Metrics)
-        )
-
-    forM_ (perTA results) $ \(taName, (Payloads{..}, vs)) ->
+    forM_ ((Nothing, commonVS) : [ (Just taName, vs) | (taName, vs) <- perTA results ]) $ \(taName, vs) ->
         execute conn
             [sql|
                 INSERT OR REPLACE INTO validation_outcomes
-                    (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (ta_name, version, validations, metrics)
+                VALUES (?, ?, ?, ?)
             |]
-            ( Just $ unTaName taName
+            ( unTaName <$> taName
             , validatedBy
             , Just $ serialiseCompressed (vs ^. typed @Validations)
             , Just $ serialiseCompressed (vs ^. typed @Metrics)
-            , Just $ serialiseCompressed roas
-            , Just $ serialiseCompressed spls
-            , Just $ serialiseCompressed aspas
-            , Just $ serialiseCompressed bgpCerts
-            , Just $ serialiseCompressed gbrs
             )
 
 -- ---------------------------------------------------------------------------
@@ -1325,8 +1322,8 @@ addCommonValidations (Tx conn) version vs = liftIO $ do
         [] -> execute conn
                 [sql|
                     INSERT INTO validation_outcomes
-                        (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                    VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
+                        (ta_name, version, validations, metrics)
+                    VALUES (NULL, ?, ?, ?)
                 |]
                 (version, newValidations, newMetrics)
         _  -> execute conn
