@@ -612,6 +612,9 @@ These are ordered by value. Each one is optional.
    - A TA certificate failure would still delete all the TA's buckets.
    - Recommended: keep the buckets on a timeout, delete on a certificate failure.
    - A kept TA is unsynced (§3.7, C1): its run may have advanced shortcuts.
+   - **Decided 2026-12-01, for Phase 2: as recommended.** A TA whose validation fails
+     (its certificate or its root CA) saves no buckets, so all of them are deleted;
+     a TA that times out writes nothing and keeps them.
 3. **Revocation through the CRL alone.** `manifestContentDigest`
    ([Util.hs:56](src/RPKI/Util.hs#L56)) skips CRL entries. A new manifest whose CRL
    revokes a CA that is still listed is therefore `SameAsShortcut`. Today the 15 min
@@ -695,7 +698,6 @@ These are ordered by value. Each one is optional.
      as a clean full pass, without C1.
    - **Recommended: yes.** The worker side goes into Phase 3, where the bench gets
      `--dirty=log`. The fetcher side replaces the `newObjectAkis` part of Phase 4.
-
 7. **Issue paths under shortcut manifests. Decided 2026-12-01: stable paths.**
    - Found in Phase 1. `collectPayloads` validated the children of a manifest
      shortcut under `ObjectFocus` of the manifest's object key. Every CA's entry
@@ -886,15 +888,15 @@ with the same TALs and options and its own root. Record:
 
 | | B0, Mac, master, 18–19 Nov | B0, Linux, master, 30 Nov–1 Dec | Phase 2 | Phase 4 | Phase 5.2 |
 |---|---|---|---|---|---|
-| Validation CPU, s/h | 116 | 209 | | | |
+| Validation CPU, s/h | 116 | 209 | not comparable, depends on the run mix (see the Phase 2 report) | | |
 | Validation runs/h | 40.4 | 49.1 | | | |
-| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | 4.5 s / 4.2 s | | | |
-| Fixed cost per worker run (F) | ~0.6 s | ~0.6 s wall, ~1.0 s CPU (see below) | | | |
-| Worker max heap, RIPE-only run | 472 MB | 469 MB | | | |
-| Main process CPU, s/h | | 30.5 (9.6-day average) | | | |
-| Main process RSS | | 425 MB | | | |
-| Bytes written per version | `roas` alone: RIPE 2.6 MB, ARIN 3.4 MB, APNIC 2.0 MB | `roas` alone: RIPE 2.4 MB, ARIN 2.7 MB, APNIC 1.85 MB, LACNIC 0.5 MB, AFRINIC 0.26 MB | | | |
-| Main process time to apply a version | | 340–440 ms (`Re-read payloads`) | | | |
+| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | 4.5 s / 4.2 s | 5.0 s / 4.6 s (master in the same window: 4.4 s / 4.3 s) | | |
+| Fixed cost per worker run (F) | ~0.6 s | ~0.6 s wall, ~1.0 s CPU (see below) | the version transaction 302–450 ms → 2–22 ms; AFRINIC-only worker 895 ms CPU, 492 ms wall | | |
+| Worker max heap, RIPE-only run | 472 MB | 469 MB | 472 MB | | |
+| Main process CPU, s/h | | 30.5 (9.6-day average) | 23.5 (master in the same window: 36.1) | | |
+| Main process RSS | | 425 MB | 373 MB (master: median 344, 292–430) | | |
+| Bytes written per version | `roas` alone: RIPE 2.6 MB, ARIN 3.4 MB, APNIC 2.0 MB | `roas` alone: RIPE 2.4 MB, ARIN 2.7 MB, APNIC 1.85 MB, LACNIC 0.5 MB, AFRINIC 0.26 MB | median 0.09 MB, p90 0.88 MB (master: 2.45 / 5.18 MB) | | |
+| Main process time to apply a version | | 340–440 ms (`Re-read payloads`) | median 273 ms, p90 380 (master: 390 / 437) | | |
 
 How the Linux B0 was measured (2026-12-01):
 - **Live:** the long-running instance in `~/tmp/rpki/master` (0.11.1, one PR before
@@ -1003,13 +1005,20 @@ After Phase 4, and again after any Phase 5 work:
 
 This section is for whoever picks the work up in a new session or on another machine.
 
-**State on 2026-12-01.**
-- Branch `per-ca-validation` is at master `a8ffe373`, plus this file and `perf/per-ca/`.
-  No code has been written.
-- None of the open decisions in §5 have been taken:
-  - Phases 0 and 1 need only decisions 4 and 5.
-  - Phases 3 and 4 need decisions 1, 2, 3 and 6.
-- Ask the maintainer to take them; don't pick.
+**State on 2026-12-01, end of day.**
+- Phases 0, 1 and 2 are done, uncommitted, on branch `per-ca-validation`. The reports
+  are in `PER-CA-REVALIDATION-CHANGES.md`.
+- Decisions taken by the maintainer:
+  - 2: keep the buckets on a timeout, delete them on a failure;
+  - 4: ignore the other branches, Phase 1 goes on master;
+  - 5: aggregate in the worker, from the blobs;
+  - 7: stable issue paths.
+- F is to be reduced after Phase 1, not before. The cost of the content hash (Phase 1,
+  about +16% worker CPU after Phase 2) was accepted for now, to be optimised later.
+- Phases 3 and 4 still need decisions 1, 3 and 6. Ask the maintainer to take them;
+  don't pick.
+- A Phase 2 instance runs in `~/tmp/rpki/per-ca-validation/live` (HTTP 41771), next to
+  the master instance.
 - Line numbers in this file are as of `a8ffe373`.
 
 **Related branches.** They were all local on the Mac when this was written, so they

@@ -275,3 +275,239 @@ interleaved run, after decision 7, so master's figure differs from the table abo
   - leave verified resources out of the entry;
   - a faster hash function.
   - Together, perhaps 0.6 s of the 2.8 s.
+
+## Phase 2 — Payloads are read from buckets
+
+Branch `per-ca-validation`, on top of Phase 1, not committed yet. The worker no longer
+stores payloads per TA, and the main process serves what the buckets have.
+- **The main process** keeps a `BucketIndex`. After every run it applies what changed
+  since the version the index has.
+- **The HTTP API** reads payloads from the buckets of a version.
+
+Decision 2 was taken for this phase: a TA that times out keeps its buckets, and one
+whose validation fails loses them.
+
+### 1. Size
+
+Both phases are uncommitted, so these are net changes against the Phase 1 numbers
+above:
+
+| File | Added | Removed | Group |
+|---|---|---|---|
+| `src/RPKI/BucketIndex.hs` (new) | 90 | – | production |
+| `src/RPKI/Workflow.hs` | 136 | 90 | production |
+| `src/RPKI/Store/Database.hs` | 74 | 37 | production |
+| `src/RPKI/AppState.hs` | 10 | 2 | production |
+| `src/RPKI/Store/SQLite.hs` | 6 | 5 | production |
+| `src/RPKI/Validation/TopDown.hs`, `Bucket.hs` | 7 | 1 | production |
+| `src/RPKI/Worker.hs`, `app/Main.hs`, `rpki-prover.cabal` | 4 | 4 | production |
+| `test/src/RPKI/Store/DatabaseSpec.hs` | 120 | 19 | tests |
+| `perf/ValidateTAsBench.hs` | 37 | 2 | bench |
+
+Against the budget of §8.1:
+- **Production:** about 330 added and 140 removed, against ~550 and ~200.
+- **Tests:** 120, against ~250.
+
+New things:
+- **Module `RPKI.BucketIndex`:**
+  - types `RtrBucket` and `BucketIndex`;
+  - functions `emptyBucketIndex`, `toRtrBucket`, `applyBucketChanges`,
+    `loadBucketIndex` and `assembleTa`.
+  - A bucket's VRPs are packed, and are slices of its TA's concatenated vectors, so
+    the main process keeps one copy. The index also keeps each TA's unique VRP
+    count, recounted only when the TA changes.
+- **`AppState.bucketIndex`,** an `MVar`.
+- **`Workflow`:**
+  - `catchUpBucketIndex`, exported for the tests;
+  - `rtrPayloadsOf` and `uniqueVrpCountsState`.
+- **`Database`:**
+  - `BucketChanges`;
+  - `getBucketChangesSince` now gives payloads, and everything when there's no
+    version. It replaces Phase 1's hash-only version.
+  - `bucketPayloadsAt`, internal.
+- **Schema:**
+  - `validation_outcomes` loses `roas`, `spls`, `aspa`, `bgps` and `gbrs`;
+  - `ca_buckets` stores payloads by type (`roas`, `aspas`, `spls`, `bgps`, `gbrs`)
+    instead of one `payloads` blob, so that `/api/aspa` and the like read only the
+    rows that have some;
+  - `currentDatabaseVersion` is 71.
+- **Worker input:** `ValidationParams` loses `allTaNames`. It was only needed for the
+  unique VRP counts.
+- **Log lines, main process:**
+  - debug `Brought the bucket index up to version V, changed TAs: [...], took X ms.`;
+  - info `The validator saved version V before it failed, it is served.`;
+  - info `The bucket index of version V is older than the oldest version kept, reading all buckets.`;
+  - `Last cached version …` now also says how many buckets it read.
+- **`Re-read payloads, took X ms.`** keeps its name, so that B0 and B2 compare. It
+  now covers building the RTR payloads, the unique VRP counts, saving them and
+  completing the version.
+- **Bench:**
+  - `payloads read back from the buckets are the TAs'`, in every round;
+  - `VRPs of the version read in X ms`.
+
+### 2. Reading order
+
+1. [BucketIndex.hs:34](src/RPKI/BucketIndex.hs#L34) `BucketIndex`, and
+   `applyBucketChanges` below it.
+2. [Database.hs:1240](src/RPKI/Store/Database.hs#L1240) `BucketChanges` and
+   `getBucketChangesSince`: C2's read, and when it gives up (pruned).
+3. [Workflow.hs:801](src/RPKI/Workflow.hs#L801) `catchUpBucketIndex`, then
+   `rtrPayloadsOf` and `uniqueVrpCountsState`.
+4. [Workflow.hs:362](src/RPKI/Workflow.hs#L362): what the main process does after a
+   run. That's `reportError`, the failure path that serves a version the worker saved,
+   and `publish`.
+5. [Workflow.hs:752](src/RPKI/Workflow.hs#L752) `loadStoredAppState`, under the lock of
+   the index.
+6. [Database.hs:1057](src/RPKI/Store/Database.hs#L1057): the payload readers of a
+   version and `bucketPayloadsAt`.
+7. [Workflow.hs:589](src/RPKI/Workflow.hs#L589) `runValidation`: what the worker saves
+   now.
+
+### 3. Existing functions that behave differently
+
+| Function | Before | After | Rule |
+|---|---|---|---|
+| `runValidation` (worker) | Saved per-TA payloads and validations, and the unique VRP counts | Saves per-TA validations only; payloads are in buckets | §3.5, §3.6 |
+| `validateTA` | A failed TA had no payloads and its buckets as produced | A failed TA has no buckets | decision 2 |
+| `saveValidationVersion` | `PerTA (Payloads, ValidationState)` | `PerTA ValidationState` | §3.5 |
+| `getVrps`, `getVrpsForTA`, `getRoas`, `getAspas`, `getSpls`, `getBgps`, `getGbrs` | Latest `validation_outcomes` row per TA at or before the version | Buckets valid at the version, active TAs. A TA without ROAs is absent from `getRoas`, rather than present and empty. | §3.5 |
+| After a successful run (main) | `getRtrPayloads` re-read every TA | Catches the index up and rebuilds the changed TAs. Counts unique VRPs, then saves them with SLURM and the limit problems. | §3.6, C2 |
+| After a failed run (main) | Wrote the version with `saveValidationVersion`, deleting what the worker may have saved | Adds the problems to the version's common row. Catches the index up, and serves what the worker saved before it died. | C2 |
+| `loadStoredAppState` | `getRtrPayloads` of the last version | Loads the index under its lock; skips if the first run got there first | C2 |
+
+Mechanical: `allTaNames` is gone from `ValidationParams` and `runValidation`.
+
+### 4. Invariants
+
+| Invariant | Enforced in | Pinned by |
+|---|---|---|
+| The index applied over skipped versions equals a fresh load | `applyBucketChanges`, `getBucketChangesSince` | DatabaseSpec "Should bring the bucket index up to date over versions it skipped" |
+| An index older than the oldest kept version reads everything again | `getBucketChangesSince` returning Nothing, `catchUpBucketIndex` | DatabaseSpec "Should read all buckets again when the version of the index is pruned" |
+| The version readers return what the buckets of the version have, active TAs only | `bucketPayloadsAt` | DatabaseSpec "Should read payload getters with fallback and active TA filtering", now on buckets |
+| What the API and RTR serve is what validation found | readers, `toRtrBucket`, `assembleTa` | Bench: read-back `True` in every round. Live: identical output to master. |
+| The start-up load and a catch-up don't interleave | the index's `MVar` | by construction; not tested |
+
+### 5. Differences from master
+
+- **`topdown-diff.sh`,** Phase 1 against Phase 2, all seven scenarios: no differences.
+  Against master the only differences are still decision 7's issue paths.
+- **Bench, three rounds:** everything read back from the buckets equals the TAs'
+  validation results, in every round. That covers the readers behind the HTTP API
+  and the index behind RTR.
+- **Live:**
+  - The Phase 2 instance ran from a copy of the master cache, next to the master
+    instance.
+  - At the same moment (16:18 UTC) they served identical sets: `vrps.csv`
+    (1,056,559 lines), `vrps-unique.csv` (1,041,276), `/api/aspa` (4,424),
+    `/api/bgpsec` (3), `/api/spls` (0) and `/api/gbrs` (1).
+  - `rtrclient` (rtrlib 0.8.0) synced from its RTR server. At one stable version, its
+    export equals `vrps-unique.csv` of that version: 1,041,278 VRPs.
+  - `rtrclient` prints ASNs above 2³¹ as negative numbers, which looked like 17
+    missing VRPs until unwrapped.
+- **Intended differences:**
+  - A timed-out TA keeps serving its previous payloads; master served none until its
+    next run (decision 2).
+  - A version the worker saved before failing is now served.
+- **Restarts:** a restart loaded 56,580 buckets in 258–401 ms and served the last
+  version straight away.
+
+### 6. Numbers
+
+**Live, B2 against B0.** Same machine, same flags, same 39 minutes (1 Dec 17:40–18:19
+UTC). The Phase 2 instance runs from a copy of the master cache taken at 16:18.
+
+| | master (B0) | Phase 2 |
+|---|---|---|
+| Main process CPU | 36.1 s/h | 23.5 s/h |
+| Main process RSS | median 344 MB (292–430) | 373 MB, flat |
+| Main process time to apply a version | median 390 ms, p90 437 (`Re-read payloads`) | median 273 ms, p90 380: catch-up 74 ms plus publish 185 ms |
+| The worker's version transaction | 302–450 ms | 2–22 ms |
+| Bytes written per version | median 2.45 MB, p90 5.18 MB | median 0.09 MB, p90 0.88 MB; a median of 59 bucket rows |
+
+Single-TA validation workers, median CPU and wall time:
+
+| TA | master | Phase 2 |
+|---|---|---|
+| AFRINIC | 1,138 ms, 779 ms | 895 ms, 492 ms |
+| LACNIC | 2,490 ms, 1,132 ms | 2,367 ms, 875 ms |
+| APNIC | 3,227 ms, 1,274 ms | 3,427 ms, 1,082 ms |
+| ARIN | 4,294 ms, 1,680 ms | 4,576 ms, 1,478 ms |
+| RIPE | 4,402 ms, 1,634 ms | 5,009 ms, 1,514 ms |
+
+- Small TAs are cheaper: the version transaction no longer reads the other TAs' VRPs
+  for the unique counts, nor writes payload blobs.
+- Big TAs are 6–14% dearer: the content hash of Phase 1 costs more than the work
+  Phase 2 removes.
+- Every worker finishes sooner.
+- The total validation CPU per hour (master 215 s/h at 49 runs/h, Phase 2 234 s/h at
+  45 runs/h) depends on which TAs the fetches triggered, so it doesn't compare across
+  instances; the per-TA medians above do.
+
+**Offline, worker level** (`--save`, interleaved, as in Phase 1):
+
+| TA set | master | Phase 2 | Phase 1 |
+|---|---|---|---|
+| all | 13.4 s CPU, 2.89 s wall | 15.6 s (+16.5%), 3.03 s | +21%, +22% wall |
+| RIPE | 4.6 s | 5.7 s (+24%) | +26% |
+| ARIN | 4.6 s | 5.1 s (+12%) | +18% |
+| APNIC | 3.3 s | 4.0 s (+21%) | +18% |
+| AFRINIC | 0.97 s | 1.13 s (+16%) | +12% |
+
+The bench's single-TA `--save` runs keep master's unique counts, so they understate
+what Phase 2 saves live.
+
+**Memory of the index.**
+- 35 MB live for 56,575 buckets, measured in the bench.
+- About 15 MB of it is the TAs' VRP vectors, which RTR's payloads share.
+- The first version kept separate vectors per bucket, at 59 MB. Live, that showed as
+  +48% RSS, so it was replaced by offsets.
+- With `--with-rtr` the main process also keeps RTR's sorted unique VRPs and diff
+  history, as master does with it. The comparison above is without RTR on either
+  side.
+
+**Reading a version.**
+- `getVrps` of a whole version takes about 0.6 s.
+- A historical `/api/vrps.csv` (35 MB) takes 1.2 s, against 0.9 s on master.
+
+### 7. Where bugs would hide
+
+- **The catch-up query (C2).** Correctness rests on three things: current rows with
+  `valid_from > A`, closed rows with `valid_to > A` that have no current row, and
+  "A older than the oldest kept version means read everything again".
+  - Both cases are tested.
+  - The pruning bound in `getBucketChangesSince` uses `MIN(version)` of
+    `validation_outcomes`. That's right only as long as pruning never deletes rows
+    newer than the oldest kept version, which `deleteClosedBuckets` ensures.
+- **Active TAs.** The readers and the index join `trust_anchors.active`. A TA removed
+  from the configuration keeps its rows; the main process doesn't serve them, which
+  is what master does.
+- **The index's slices.** A bucket's VRPs are `(offset, count)` into its TA's vectors.
+  They're valid only together with the `perTa` entry they were cut from; both are
+  replaced in one `applyBucketChanges`. The catch-up test compares a catch-up over
+  skipped versions with a fresh load.
+- **A version saved by a worker that then failed.**
+  - It's served now. Its common row gets the worker's problems, the SLURM problems and
+    the counts.
+  - Not tested end to end: killing a worker between its commit and its reply takes a
+    tight race, and Phase 4's kill test covers it.
+- **The start-up lock.** `loadStoredAppState` and the first catch-up both take the
+  index's `MVar`. The load skips if the first run got there first. There's no test
+  for the race.
+- **Order of payloads.** `getRoas` groups rows per TA in an unspecified order and keeps
+  the first ROA of a key. In valid data a ROA is in one bucket.
+- **Performance traps.** `getRoas` once appended to lists, which is quadratic over
+  RIPE's 23k buckets; a historical `vrps.csv` took 5.3 s. It's fixed, and the bench
+  now times a forced `getVrps`.
+
+### 8. Leftovers
+
+- `getRtrPayloads` is unused now; it's kept because the plan lists it.
+- The bucket publication points, pending counts and next changes aren't in the index
+  yet. Phase 4 derives `TaValidationResult` from them.
+- `/api/aspa`, `/api/bgpsec`, `/api/spls` and `/api/gbrs` scan `ca_buckets` and take
+  50–100 ms, against 2–42 ms. The index could serve the latest version's ASPAs and
+  BGPsec from memory if that matters.
+- **The content hash still costs the worker about 16%** (§6). As agreed, it's left for
+  after Phase 2.
+- **`rtrclient` prints ASNs above 2³¹ as negative numbers.** Unwrap them when comparing
+  its export with the API.
