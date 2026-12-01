@@ -46,7 +46,11 @@ data CaEntry = CaEntry {
         -- | The scopes the CA was entered with, issues reported in it are under them
         scopes            :: Scopes,
         verifiedResources :: Maybe (VerifiedRS PrefixesAndAsns),
-        overclaiming      :: Bool
+        overclaiming      :: Bool,
+        -- | The CA was validated from its shortcut, not from its certificate.
+        -- The two report under different scopes, so a CA is resumed the way 
+        -- it was entered (§3.4, step 3).
+        viaShortcut       :: Bool
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -79,6 +83,52 @@ data CaBucket = CaBucket {
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
+
+
+-- | What a run gives for the buckets of a TA
+data TaBuckets 
+    -- | All of them: a stored bucket that isn't here is gone
+    = AllBuckets [CaBucket]
+    -- | A partial run (§3.4): the buckets it validated, and the ones that are gone
+    | SomeBuckets [CaBucket] (Set SKI)
+    deriving stock (Show, Eq, Ord, Generic)
+
+bucketsOf :: TaBuckets -> [CaBucket]
+bucketsOf = \case 
+    AllBuckets bs    -> bs
+    SomeBuckets bs _ -> bs
+
+-- | How a TA is validated (§3.4)
+data RevalidationScope 
+    = WholeTa 
+    -- | These CAs, with what's under them that changed
+    | SomeCas (Set SKI)
+    deriving stock (Show, Eq, Ord, Generic)
+
+-- | WholeTa absorbs SomeCas
+instance Semigroup RevalidationScope where
+    SomeCas a <> SomeCas b = SomeCas (a <> b)
+    _         <> _         = WholeTa
+
+-- | A current bucket, as a run reads it at its start (§3.4, step 1)
+data StoredBucket = StoredBucket {
+        certKey     :: ObjectKey,
+        parentSki   :: Maybe SKI,
+        contentHash :: Hash,
+        nextChange  :: EarliestValidityChange,
+        -- | Read only for the TAs that are validated partially
+        details     :: Maybe BucketDetails
+    }
+    deriving stock (Show, Eq, Generic)
+
+-- | Decoded when they're used: a partial run needs few of the entries, and 
+-- the states and publication points of the buckets it doesn't validate.
+data BucketDetails = BucketDetails {
+        entry :: ~CaEntry,
+        state :: ~ValidationState,
+        pps   :: ~BucketPPs
+    }
+    deriving stock (Show, Eq, Generic)
 
 
 -- | The payloads of a CA, while its leaves are being validated.

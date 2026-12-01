@@ -262,9 +262,11 @@ state they came with: that's in the bucket.
 -}
 withCaBucket :: ValidatorIO es =>
                 TopDownContext
+            -- | The CA is validated from its shortcut
+            -> Bool
             -> (TopDownContext -> Eff (Reader Scopes : Error AppError : State ValidationState : es) ())
             -> Eff es (Set VIssue)
-withCaBucket topDownContext validate = do
+withCaBucket topDownContext viaShortcut validate = do
     scopes  <- askScopes
     builder <- liftIO newBucketBuilder
     (r, vs) <- runValidator scopes $ validate $ topDownContext & #bucket .~ builder
@@ -291,7 +293,8 @@ withCaBucket topDownContext validate = do
                     pathDepth         = topDownContext ^. #currentPathDepth,
                     scopes            = scopes,
                     verifiedResources = topDownContext ^. #verifiedResources,
-                    overclaiming      = topDownContext ^. #overclaimingHappened
+                    overclaiming      = topDownContext ^. #overclaimingHappened,
+                    viaShortcut       = viaShortcut
                 }
             let bucket = CaBucket {
                     key         = BucketKey (topDownContext ^. #taName) ski,

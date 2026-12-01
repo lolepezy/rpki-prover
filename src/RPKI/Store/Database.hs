@@ -43,7 +43,8 @@ module RPKI.Store.Database (
     getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps, getSpls,
     saveValidationVersion, deleteValidationVersion,
     BucketBase(..), BucketWrites(..), SavedBuckets(..),
-    getCurrentBucketHashes, prepareBucketWrites, saveBuckets,
+    getCurrentBuckets, prepareBucketWrites, saveBuckets,
+    issuersOfSki, getCaShortcutByKey,
     BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
@@ -166,7 +167,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 71
+currentDatabaseVersion = 72
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1118,7 +1119,7 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
 data BucketBase = BucketBase {
         -- | The last version that wrote the buckets of the TA, its head (C3)
         headVersion :: Maybe WorldVersion,
-        hashes      :: Map.Map SKI Hash
+        buckets     :: Map.Map SKI StoredBucket
     }
     deriving stock (Show, Eq, Generic)
 
@@ -1127,8 +1128,8 @@ data BucketWrites = BucketWrites {
         base    :: Maybe WorldVersion,
         -- | New buckets and the ones with different content
         changed :: [CaBucket],
-        -- | Buckets that the run didn't produce. A run validates the whole TA, 
-        -- so they're gone.
+        -- | Buckets that are gone: the ones a run of the whole TA didn't produce,
+        -- or the ones a partial run found gone
         deleted :: [SKI]
     }
     deriving stock (Show, Eq, Generic)
@@ -1147,24 +1148,67 @@ instance Semigroup SavedBuckets where
 instance Monoid SavedBuckets where
     mempty = SavedBuckets 0 0 []
 
--- | Read in one transaction, so that the hashes are the ones the head wrote
-getCurrentBucketHashes :: MonadIO m => Tx mode -> [TaName] -> m (Map.Map TaName BucketBase)
-getCurrentBucketHashes (Tx conn) taNames = liftIO $
-    fmap Map.fromList $ forM taNames $ \taName -> do
-        heads <- query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only $ unTaName taName)
-        rows  <- query conn
-                    "SELECT ski, content_hash FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL"
-                    (Only $ unTaName taName)
-        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList rows))
+-- | The current buckets of the TAs, read in one transaction, so that they're 
+-- the ones the head wrote. The TAs to validate partially get the details of 
+-- their buckets too.
+getCurrentBuckets :: MonadIO m => Tx mode -> [TaName] -> Set.Set TaName -> m (Map.Map TaName BucketBase)
+getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
+    fmap Map.fromList $ forM taNames $ \taName@(TaName ta) -> do
+        heads <- query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only ta)
+        buckets <- if taName `Set.member` withDetails
+            then do
+                rows <- query conn
+                    [sql|
+                        SELECT ski, cert_key, parent_ski, content_hash, next_change, entry, state, pps
+                        FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
+                    |] (Only ta)
+                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) $ Just $
+                                BucketDetails (deserialiseCompressed entry)
+                                              (maybe mempty deserialiseCompressed state)
+                                              (deserialiseCompressed pps))
+                     | (ski, certKey, parentSki, hash, nextChange, entry, state, pps) <- rows ]
+            else do
+                rows <- query conn
+                    [sql|
+                        SELECT ski, cert_key, parent_ski, content_hash, next_change
+                        FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
+                    |] (Only ta)
+                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) Nothing)
+                     | (ski, certKey, parentSki, hash, nextChange) <- rows ]
+        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList buckets))
+  where
+    nextChangeOf :: Int64 -> EarliestValidityChange
+    nextChangeOf = EarliestValidityChange . Instant
+
+-- | The keys whose CAs issued certificates with this SKI. A key without a 
+-- bucket is under one of them, if it's anywhere (§3.4, step 2).
+issuersOfSki :: MonadIO m => Tx mode -> SKI -> m [SKI]
+issuersOfSki (Tx conn) ski = liftIO $
+    map (\(Only (AKI ki)) -> SKI ki) <$> 
+        query conn "SELECT DISTINCT aki FROM certificates WHERE ski = ? AND aki IS NOT NULL" (Only ski)
+
+-- | The shortcut of a CA certificate, if it's a valid one
+getCaShortcutByKey :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe CaShortcut)
+getCaShortcutByKey (Tx conn) key = liftIO $ do
+    rows <- query conn "SELECT data FROM shortcuts WHERE object_key = ?" (Only key)
+    pure $! case deserialiseCompressed . fromOnly <$> listToMaybe rows of
+        Just (CaChild caShortcut _) -> Just caShortcut
+        _                           -> Nothing
 
 -- | Done before the write transaction. An unchanged bucket isn't written (§3.5).
-prepareBucketWrites :: Map.Map TaName BucketBase -> Map.Map TaName [CaBucket] -> Map.Map TaName BucketWrites
-prepareBucketWrites bases = Map.mapWithKey $ \taName buckets -> let
+prepareBucketWrites :: Map.Map TaName BucketBase -> Map.Map TaName TaBuckets -> Map.Map TaName BucketWrites
+prepareBucketWrites bases = Map.mapWithKey $ \taName taBuckets -> let
         BucketBase {..} = Map.findWithDefault (BucketBase Nothing mempty) taName bases
-        changed = [ b | b <- buckets, Map.lookup (b ^. #key . #ski) hashes /= Just (b ^. #contentHash) ]
-        produced = Set.fromList [ b ^. #key . #ski | b <- buckets ]
-        deleted = filter (`Set.notMember` produced) $ Map.keys hashes
-    in BucketWrites headVersion changed deleted
+        changedOf = filter $ \b -> 
+            fmap (.contentHash) (Map.lookup (b ^. #key . #ski) buckets) /= Just (b ^. #contentHash)
+    in case taBuckets of 
+        AllBuckets produced -> let 
+                producedKeys = Set.fromList [ b ^. #key . #ski | b <- produced ]
+            in BucketWrites headVersion (changedOf produced) $
+                    filter (`Set.notMember` producedKeys) $ Map.keys buckets
+        SomeBuckets validated gone -> 
+            BucketWrites headVersion (changedOf validated) $
+                filter (`Map.member` buckets) $ Set.toList gone
 
 -- | Write the buckets of a version, in the transaction that saves the version.
 --

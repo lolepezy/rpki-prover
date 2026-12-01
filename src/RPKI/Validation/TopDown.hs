@@ -44,7 +44,6 @@ import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Monoid                      (Sum (..))
-import           Data.Monoid.Generic
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import           Data.String.Interpolate.IsString
@@ -138,14 +137,12 @@ data TopDownResult = TopDownResult {
         -- | The buckets of the CAs, the payloads and the validations above are
         -- put together from them (R6). Decision 2: Nothing if the TA didn't 
         -- finish, then its stored buckets stay; none if its validation failed.
-        buckets                :: Maybe [CaBucket]
+        buckets                :: Maybe TaBuckets
     }
     deriving stock (Show, Eq, Ord, Generic)    
-    deriving Semigroup via GenericSemigroup TopDownResult
-    deriving Monoid    via GenericMonoid TopDownResult
 
 fromValidations :: ValidationState -> TopDownResult
-fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty mempty
+fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty Nothing
 
 data TroubledChildLoadPath = TroubledFromParsed | TroubledFromOriginal
     deriving stock (Show, Eq, Ord, Generic)
@@ -263,11 +260,11 @@ validateTA appContext@AppContext{..} tal topDownContext = do
                     -- Decision 2: a TA whose validation failed has no payloads, as
                     -- before buckets, so it has no buckets. What they reported is
                     -- in the validations of the TA.
-                    & #buckets ?~ []
+                    & #buckets ?~ AllBuckets []
         Right _ -> do
             let payloads = mergedPayloads $ map (.payloads) buckets
             let roas = payloads ^. #roas
-            pure $ TopDownResult { buckets = Just buckets, .. }
+            pure $ TopDownResult { buckets = Just $ AllBuckets buckets, .. }
 
   where
     taName = getTaName tal
@@ -320,8 +317,12 @@ validateCa
     appContext@AppContext {..}
     topDownContext@TopDownContext {..}
     ca = 
-    withCaBucket topDownContext $ \caContext -> limitChecked caContext
+    withCaBucket topDownContext viaShortcut $ \caContext -> limitChecked caContext
   where
+    viaShortcut = case ca of 
+        CaShort _ -> True
+        CaFull _  -> False
+
     limitChecked caContext
         -- The depth is of one path, e.g. of a CA that keeps issuing CAs under 
         -- itself, so only this path is cut and the rest of the TA is validated

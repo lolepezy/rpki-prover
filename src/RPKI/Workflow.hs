@@ -614,7 +614,7 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate = do
     -- C3: the buckets of the TAs as they are before the run, it writes what 
     -- it changes in them
     bucketBases <- DB.roTxT database $ \tx -> 
-                    DB.getCurrentBucketHashes tx (map getTaName talsToValidate)
+                    DB.getCurrentBuckets tx (map getTaName talsToValidate) mempty
 
     results <- validateMultipleTAs appContext worldVersion talsToValidate
 

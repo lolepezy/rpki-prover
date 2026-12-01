@@ -96,7 +96,7 @@ import           RPKI.TAL                (TAL, getTaName, parseTAL)
 import           RPKI.Time               (Instant (..), thisInstant, unNow, TimeMs (..), timedMS)
 import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
-import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..))
+import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..), bucketsOf)
 import           RPKI.Workflow           (runValidation)
 
 
@@ -230,7 +230,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
     now <- maybe (unNow <$> thisInstant) pure fixedNow
     let worldVersion = instantToVersion now
 
-    bases   <- DB.roTxT database $ \tx -> DB.getCurrentBucketHashes tx (map getTaName tals)
+    bases   <- DB.roTxT database $ \tx -> DB.getCurrentBuckets tx (map getTaName tals) mempty
     results <- timedRound i $ validateMultipleTAs appContext worldVersion tals
 
     -- Saved as a version after the last one that saved them, so that rounds 
@@ -241,7 +241,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
     saved <- DB.rwTxT database $ \tx -> DB.saveBuckets tx saveVersion writes
     wall1 <- getMonotonicTimeNSec
     printf "          buckets=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"
-        (sum [ length bs | Just bs <- map (^. #buckets) (Map.elems results) ])
+        (sum [ length (bucketsOf bs) | Just bs <- map (^. #buckets) (Map.elems results) ])
         (saved ^. #written) (saved ^. #closed) (show $ saved ^. #refused)
         ((wall1 - wall0) `div` 1_000_000)
 
@@ -262,7 +262,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
             [ foldMap (^. #pps . #fetcheables) bs == r ^. #discoveredRepositories
               && foldMap (^. #pps . #rsyncPublicationPoints) bs == r ^. #rsyncPublicationPoints
               && Sum (sum $ map (^. #pps . #pendingCas) bs) == r ^. #pendingCas
-            | r <- Map.elems results, Just bs <- [r ^. #buckets] ]
+            | r <- Map.elems results, Just bs <- [bucketsOf <$> r ^. #buckets] ]
     printf "          publication points of the buckets are the TAs': %s\n" (show ppsOfBuckets)
 
     -- What the HTTP API reads of the version, and what RTR serves from the
@@ -432,7 +432,7 @@ dumpResults dir AppContext {..} worldVersion results = do
                 show $ sum $ map Set.size $ Map.elems issues,
                 show $ b ^. #entry . #parentSki]
         | (ta, r) <- tas
-        , b@CaBucket { key = BucketKey { ski } } <- fromMaybe [] $ r ^. #buckets
+        , b@CaBucket { key = BucketKey { ski } } <- maybe [] bucketsOf $ r ^. #buckets
         , let Validations issues = b ^. #state . #validations ]
 
     -- The objects marked as used by this run, i.e. the ones the cleanup would
