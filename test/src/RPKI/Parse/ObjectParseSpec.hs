@@ -2,6 +2,8 @@ module RPKI.Parse.ObjectParseSpec where
 
 import Control.Lens
 import qualified Data.ByteString        as BS
+import qualified Data.ByteString.Char8  as BSC
+import qualified Data.Map.Strict        as Map
 import qualified Data.List              as List
 import           Data.Maybe (isJust)
 import qualified Data.Set               as Set
@@ -13,6 +15,9 @@ import           RPKI.Reporting
 import           RPKI.Parse.Parse
 import           RPKI.Parse.Internal.Aspa
 import           RPKI.Parse.Internal.SPL
+
+import           Data.ASN1.Types (ASN1CharacterString (..), ASN1StringEncoding (..), OID)
+import           Data.X509 (DistinguishedName (..))
 import           RPKI.Validation.ObjectValidation (prevalidateObject)
 
 import           Test.Tasty
@@ -35,7 +40,8 @@ objectParseSpec = testGroup "Unit tests for object parsing" [
     filenameToObjectTypeSpec,
     objectExtensionsSpec,
     shouldParseErikIndex,
-    shouldParseErikPartition
+    shouldParseErikPartition,
+    rpkiNameSpec
   ]
 
 
@@ -51,10 +57,8 @@ prevalidationSpec = testGroup "Prevalidation of real objects"
     [ shouldPrevalidate "test/data/afrinic_mft1.mft"                MFT
     , shouldPrevalidate "test/data/afrinic_mft2.mft"                MFT
     , shouldPrevalidate "test/data/AS204325.asa"                    ASPA
-    , shouldPrevalidate "test/data/9X0AhXWTJDl8lJhfOwvnac-42CA.spl" SPL
     , shouldPrevalidate "test/data/ClF4YOBviAEnwFokhNG1NXBZjEA.gbr" GBR
     , shouldPrevalidate "test/data/VZgMGXDlMc_DQX3QkQKbaQ0K8vM.gbr" GBR
-    , shouldPrevalidate "test/data/checklist.sig"                   RSC
     , shouldPrevalidate "test/data/bgp_router_cert.cer"             CER
     , shouldPrevalidate "test/data/big_cert.cer"                    CER
     , shouldPrevalidate "test/data/smaller.cer"                     CER
@@ -70,6 +74,11 @@ prevalidationSpec = testGroup "Prevalidation of real objects"
     --     `getInteger` rejects it in the providers list.
     --   * test/data/checklist.sig.1 has certificate serial number 0, which 
     --     `makeSerial` rejects per RFC 5280 section 4.1.2.2.
+
+    -- Real objects, but the commonName of their EE certificates is a UTF8String, 
+    -- RFC 6487 section 4.4 requires PrintableString (rpki-client rejects them too).
+    , shouldBeRejectedForName "test/data/9X0AhXWTJDl8lJhfOwvnac-42CA.spl" SPL
+    , shouldBeRejectedForName "test/data/checklist.sig"                   RSC
     ]
   where
     shouldPrevalidate path objectType = 
@@ -81,6 +90,16 @@ prevalidationSpec = testGroup "Prevalidation of real objects"
                 Right _ -> pure ()
                 Left e  -> HU.assertFailure $ 
                     "Failed to prevalidate " <> path <> ": " <> show e
+
+    shouldBeRejectedForName path objectType = 
+        HU.testCase ("Should reject " <> path <> " because of the subject name") $ do 
+            bs <- BS.readFile path
+            let (r, _) = runValidatorPure (newScopes "prevalidate") $ 
+                            readObjectOfType objectType (hashed bs) >>= prevalidateObject
+            case r of 
+                Left (ValidationE (InvalidName "subject" _)) -> pure ()
+                Left e  -> HU.assertFailure $ "Expected InvalidName for " <> path <> ", got " <> show e
+                Right _ -> HU.assertFailure $ "Expected InvalidName for " <> path <> ", but it passed"
 
 
 shoudlParseBGPSec :: TestTree
@@ -192,3 +211,59 @@ filenameToObjectTypeSpec = testGroup "Filename to object type mapping" [
     check filename expected =
         HU.testCase (show filename <> " -> " <> show expected) $
             HU.assertEqual "" expected (nameObjectType filename)
+
+{- | Names in certificates and CRLs, RFC 6487 sections 4.4, 4.5 and 5, 
+   the same rules as rpki-client applies.
+-}
+rpkiNameSpec :: TestTree
+rpkiNameSpec = testGroup "Subject and issuer names" [
+        accepted "commonName only"              [cn "ripe-ncc-ta"],
+        accepted "commonName and serialNumber"  [cn "A91E5ABE", sn "4C6E8A70D1DB9B4B5E23EB2E0D5D8E41F0D9C8E1"],
+        accepted "serialNumber first"           [sn "1", cn "x"],
+        accepted "all PrintableString chars"    [cn "AZaz09 '()+,-./:=?"],
+        accepted "64 octet commonName"          [cn $ replicate 64 'a'],
+        accepted "64 octet serialNumber"        [cn "x", sn $ replicate 64 '1'],
+
+        rejected "empty name"                   [],
+        rejected "missing commonName"           [sn "1"],
+        rejected "duplicate commonName"         [cn "a", cn "b"],
+        rejected "duplicate serialNumber"       [cn "a", sn "1", sn "2"],
+        rejected "unexpected attribute"         [cn "a", (organization, printable "RIPE NCC")],
+        rejected "UTF8String commonName"        [(id_at_commonName, utf8 "a")],
+        rejected "IA5String commonName"         [(id_at_commonName, ASN1CharacterString IA5 "a")],
+        rejected "UTF8String serialNumber"      [cn "a", (id_at_serialNumber, utf8 "1")],
+        rejected "'_' in commonName"            [cn "a_b"],
+        rejected "'@' in serialNumber"          [cn "a", sn "1@2"],
+        rejected "empty commonName"             [cn ""],
+        rejected "empty serialNumber"           [cn "a", sn ""],
+        rejected "65 octet commonName"          [cn $ replicate 65 'a'],
+        rejected "539 octet commonName"         [cn $ replicate 539 'a'],
+        rejected "541 octet commonName"         [cn $ replicate 541 'a'],
+        rejected "65 octet serialNumber"        [cn "a", sn $ replicate 65 '1'],
+        rejected "540 octet serialNumber"       [cn "a", sn $ replicate 540 '1'],
+
+        HU.testCase "Accepts a 540 octet commonName (hex-encoded SPKI) without a warning" $ do
+            let (r, vs) = validate [cn $ replicate 540 'A']
+            HU.assertEqual "It is accepted" (Right ()) r
+            let Validations m = vs.validations
+            HU.assertBool "There are no warnings" $ all Set.null $ Map.elems m
+    ]
+  where
+    accepted name elements = HU.testCase ("Accepts " <> name) $ 
+        HU.assertEqual "Validation result" (Right ()) (fst $ validate elements)
+
+    rejected name elements = HU.testCase ("Rejects " <> name) $ 
+        case fst $ validate elements of
+            Left (ValidationE (InvalidName "subject" _)) -> pure ()
+            other -> HU.assertFailure $ "Expected InvalidName, got " <> show other
+
+    validate elements = runValidatorPure (newScopes "name") $ 
+                            validateRpkiName "subject" $ DistinguishedName elements
+
+    cn s = (id_at_commonName, printable s)
+    sn s = (id_at_serialNumber, printable s)
+    printable = ASN1CharacterString Printable . BSC.pack
+    utf8      = ASN1CharacterString UTF8 . BSC.pack
+
+    organization :: OID
+    organization = [2, 5, 4, 10]

@@ -162,7 +162,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 70
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"

@@ -237,6 +237,9 @@ validateTACert tal now u (CerRO taCert) = do
     unless (talSPKI == spki) $ vError $ SPKIMismatch talSPKI spki
     void $ validateObjectValidityPeriod taCert now
     validateTaCertAKI taCert u
+    let cert = cwsX509certificate $ getCertWithSignature taCert
+    validateRpkiName "issuer" $ certIssuerDN cert
+    validateRpkiName "subject" $ certSubjectDN cert
     signatureCheck $ validateSignMaterial taCert taCert
     validateCaCertExtensions $ extractExtensions taCert
     pure $ extractCert taCert
@@ -1051,6 +1054,10 @@ validateCertX509Structure certWS@CertificateWithSignature { cwsX509certificate =
     -- notBefore must be strictly before notAfter        
     when (newInstant nb >= newInstant na) $
         vError CertValidityPeriodInvalid
+
+    -- https://www.rfc-editor.org/rfc/rfc6487#section-4.4 and 4.5
+    validateRpkiName "issuer" $ certIssuerDN cert
+    validateRpkiName "subject" $ certSubjectDN cert
 
     -- Serial number must be positive and within 20 octets (RFC 5280 §4.1.2.2)
     case makeSerial $ certSerial cert of 
