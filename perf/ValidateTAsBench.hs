@@ -41,6 +41,15 @@
 -- limits of validation, as `--max-certificate-path-depth`, 
 -- `--max-total-tree-size` and `--max-ta-repositories` do for the program.
 --
+-- `--dirty=FILE`, `--dirty=random:K` and `--dirty=due` validate partially
+-- (PER-CA-REVALIDATION.md, §3.4): every TA as `SomeCas`, starting from the 
+-- CAs with the SKIs in FILE (one hex SKI per line, or a TA name and a hex SKI),
+-- from K current buckets picked by their SKIs, or from the buckets due to 
+-- change by now. A TA without buckets is validated whole.
+--
+-- `--die-before-save` stops after validation, before the buckets are saved,
+-- as a validation worker that is killed there.
+--
 -- `--full`, `--reconsidered` and `--strict-manifests` are what
 -- `--no-incremental-validation`, `--allow-overclaiming` and
 -- `--strict-manifest-validation` are to the program.
@@ -51,7 +60,11 @@ import           Control.Lens            ((&), (.~), (^.))
 import           Control.Monad           (forM, forM_, unless, void, when, (<=<))
 import           Control.Exception       (evaluate)
 
+import qualified Data.ByteString          as BS
+import qualified Data.ByteString.Base16   as B16
+import qualified Data.ByteString.Char8    as C8
 import qualified Data.ByteString.Lazy     as LBS
+import qualified Data.ByteString.Short    as BSS
 import           Data.Either              (rights)
 import           Data.Int                 (Int64)
 import           Data.Maybe               (fromMaybe, listToMaybe, mapMaybe)
@@ -71,6 +84,7 @@ import           System.Mem              (performMajorGC)
 import           System.Directory        (createDirectoryIfMissing, doesFileExist)
 import           System.CPUTime          (getCPUTime)
 import           System.Environment      (getArgs)
+import           System.Exit             (exitSuccess)
 import           System.FilePath         ((</>))
 import           Debug.Trace             (traceMarkerIO)
 import           Text.Printf             (printf)
@@ -79,7 +93,8 @@ import           RPKI.AppContext
 import           RPKI.AppState           (instantToVersion, newAppState, nextWorldVersion)
 import           RPKI.AppTypes           (Count (..), Size (..), WorldVersion)
 import           RPKI.Config
-import           RPKI.Domain             (Roas (..), TaName (..), URI (..), ValidationRFC (..))
+import           RPKI.Domain             (EarliestValidityChange (..), KI (..), Roas (..), SKI (..), TaName (..), 
+                                          URI (..), ValidationRFC (..), mkKI)
 import           RPKI.Reporting          (ValidationState)
 import           RPKI.Domain.Vrps        (estimateVrpCountRoas, toVrps, vrpsCount)
 import           RPKI.Domain             (PerTA (..), perTA)
@@ -96,7 +111,8 @@ import           RPKI.TAL                (TAL, getTaName, parseTAL)
 import           RPKI.Time               (Instant (..), thisInstant, unNow, TimeMs (..), timedMS)
 import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
-import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..), bucketsOf)
+import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..), RevalidationScope (..), 
+                                                 TaBuckets (..), bucketsOf)
 import           RPKI.Workflow           (runValidation)
 
 
@@ -114,8 +130,9 @@ defaultRepeats = 3
 main :: IO ()
 main = do
     (flags, args) <- List.partition ("--" `List.isPrefixOf`) <$> getArgs
-    let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug", "--save"]
-                   || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--tas=", "--max-depth=", "--max-tree-size=", "--max-repositories="]
+    let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug", "--save", "--die-before-save"]
+                   || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--tas=", "--max-depth=", "--max-tree-size=", 
+                                                 "--max-repositories=", "--dirty="]
     -- A mistyped flag would quietly compare the wrong things
     case filter (not . knownFlag) flags of
         []      -> pure ()
@@ -125,6 +142,7 @@ main = do
             [ Instant (seconds * 1_000_000_000)
             | Just seconds <- map (readMaybe <=< List.stripPrefix "--now=") flags ]
         dumpDir = listToMaybe [ d | Just d <- map (List.stripPrefix "--dump=") flags ]
+        dirty   = listToMaybe [ parseDirty d | Just d <- map (List.stripPrefix "--dirty=") flags ]
         intFlag name = listToMaybe [ n | Just n <- map (readMaybe <=< List.stripPrefix name) flags ]
         limit name setting = maybe id (\n -> #validationConfig . setting .~ n) (intFlag name)
         hasFlag f = f `elem` flags
@@ -197,8 +215,8 @@ main = do
         forM_ [1 .. repeats] $ \i -> do
             let dumpTo d = if repeats == 1 then d else d </> show i
             if hasFlag "--save"
-                then saveIteration i appContext fixedNow tals
-                else runIteration i appContext fixedNow (dumpTo <$> dumpDir) tals
+                then saveIteration i appContext fixedNow dirty tals
+                else runIteration i appContext fixedNow (dumpTo <$> dumpDir) dirty (hasFlag "--die-before-save") tals
   where
     readMaybe s = case reads s of
         [(n, "")] -> Just n
@@ -225,13 +243,62 @@ ensureTals logger talDir =
     dropTalExtension f = take (length f - 4) f
 
 
-runIteration :: Int -> AppContext -> Maybe Instant -> Maybe FilePath -> [TAL] -> IO ()
-runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
+-- | Which CAs a partial run starts from
+data DirtySpec = DirtyFromFile FilePath | DirtyRandom Int | DirtyDue
+
+parseDirty :: String -> DirtySpec
+parseDirty s
+    | Just k <- List.stripPrefix "random:" s = DirtyRandom $ read k
+    | s == "due"                             = DirtyDue
+    | otherwise                              = DirtyFromFile s
+
+-- | How to validate each TA, and the buckets of the TAs as the run reads them
+revalidationScopes :: AppContext -> Instant -> Maybe DirtySpec -> [TAL] 
+                   -> IO (Map TaName RevalidationScope, Map TaName DB.BucketBase)
+revalidationScopes AppContext {..} now dirty tals = do
+    let taNames = map getTaName tals
+    scopes <- case dirty of
+        Nothing   -> pure mempty
+        Just spec -> do
+            current <- DB.roTxT database $ \tx -> DB.getCurrentBuckets tx taNames mempty
+            let allKeys = [ (ta, ski) | (ta, b) <- Map.toList current, ski <- Map.keys $ b ^. #buckets ]
+            keys <- case spec of
+                -- SKIs are hashes, ordering them by their last bytes picks 
+                -- buckets all over the tree
+                DirtyRandom k -> pure $ take k $ List.sortOn (\(_, SKI (KI s)) -> BS.reverse $ BSS.fromShort s) allKeys
+                DirtyDue      -> pure [ (ta, ski) | (ta, b) <- Map.toList current, (ski, stored) <- Map.toList $ b ^. #buckets,
+                                                    stored ^. #nextChange <= EarliestValidityChange now ]
+                DirtyFromFile f -> do
+                    ls <- lines <$> readFile f
+                    pure [ (ta, SKI $ mkKI bytes)
+                         | (tas, hex) <- mapMaybe (fileLine . words) ls
+                         , Right bytes <- [B16.decode $ C8.pack hex]
+                         , ta <- maybe taNames pure tas ]
+            let scopes = Map.unionWith (<>) 
+                    (Map.fromListWith (<>) [ (ta, SomeCas $ Set.singleton ski) | (ta, ski) <- keys ])
+                    (Map.fromList [ (ta, SomeCas mempty) | ta <- taNames ])
+            printf "          dirty: %d CA(s) in %d TA(s)\n" (length keys) (Set.size $ Set.fromList $ map fst keys)
+            pure scopes
+    bases <- DB.roTxT database $ \tx -> 
+                DB.getCurrentBuckets tx taNames (Map.keysSet $ Map.filter (/= WholeTa) scopes)
+    pure (scopes, bases)
+  where
+    fileLine = \case
+        [hex]     -> Just (Nothing, hex)
+        [ta, hex] -> Just (Just $ TaName $ Text.pack ta, hex)
+        _         -> Nothing
+
+runIteration :: Int -> AppContext -> Maybe Instant -> Maybe FilePath -> Maybe DirtySpec -> Bool -> [TAL] -> IO ()
+runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave tals = do
     now <- maybe (unNow <$> thisInstant) pure fixedNow
     let worldVersion = instantToVersion now
 
-    bases   <- DB.roTxT database $ \tx -> DB.getCurrentBuckets tx (map getTaName tals) mempty
-    results <- timedRound i $ validateMultipleTAs appContext worldVersion bases mempty tals
+    (scopes, bases) <- revalidationScopes appContext now dirty tals
+    results <- timedRound i $ validateMultipleTAs appContext worldVersion bases scopes tals
+
+    when dieBeforeSave $ do 
+        putStrLn "          stopped before saving the buckets"
+        exitSuccess
 
     -- Saved as a version after the last one that saved them, so that rounds 
     -- of the same moment can be saved too
@@ -240,8 +307,9 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
     let writes = DB.prepareBucketWrites bases $ Map.mapMaybe (^. #buckets) results
     saved <- DB.rwTxT database $ \tx -> DB.saveBuckets tx saveVersion writes
     wall1 <- getMonotonicTimeNSec
-    printf "          buckets=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"
+    printf "          buckets=%d gone=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"
         (sum [ length (bucketsOf bs) | Just bs <- map (^. #buckets) (Map.elems results) ])
+        (sum [ Set.size gone | Just (SomeBuckets _ gone) <- map (^. #buckets) (Map.elems results) ])
         (saved ^. #written) (saved ^. #closed) (show $ saved ^. #refused)
         ((wall1 - wall0) `div` 1_000_000)
 
@@ -262,7 +330,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
             [ foldMap (^. #pps . #fetcheables) bs == r ^. #discoveredRepositories
               && foldMap (^. #pps . #rsyncPublicationPoints) bs == r ^. #rsyncPublicationPoints
               && Sum (sum $ map (^. #pps . #pendingCas) bs) == r ^. #pendingCas
-            | r <- Map.elems results, Just bs <- [bucketsOf <$> r ^. #buckets] ]
+            | r <- Map.elems results, Just (AllBuckets bs) <- [r ^. #buckets] ]
     printf "          publication points of the buckets are the TAs': %s\n" (show ppsOfBuckets)
 
     -- What the HTTP API reads of the version, and what RTR serves from the
@@ -271,7 +339,8 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
         <$> DB.getRoas tx saveVersion <*> DB.getAspas tx saveVersion <*> DB.getBgps tx saveVersion
         <*> DB.getSpls tx saveVersion <*> DB.getGbrs tx saveVersion <*> DB.getBucketChangesSince tx Nothing
     let (storedRoas, storedAspas, storedBgps, storedSpls, storedGbrs, current) = stored
-        validated = [ (ta, r ^. #payloads) | (ta, r) <- Map.toList results, Just _ <- [r ^. #buckets] ]
+        -- A partial run has the payloads of the CAs it validated only
+        validated = [ (ta, r ^. #payloads) | (ta, r) <- Map.toList results, Just (AllBuckets _) <- [r ^. #buckets] ]
         withoutEmpty = filter ((/= mempty) . snd)
         index = maybe emptyBucketIndex
                     (\c -> loadBucketIndex (c ^. #upTo) [ (k, p) | (k, _, p) <- c ^. #changed ]) current
@@ -340,12 +409,13 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
 
 
 -- | A validation worker's run: validation, then saving the version
-saveIteration :: Int -> AppContext -> Maybe Instant -> [TAL] -> IO ()
-saveIteration i appContext@AppContext {..} fixedNow tals = do
+saveIteration :: Int -> AppContext -> Maybe Instant -> Maybe DirtySpec -> [TAL] -> IO ()
+saveIteration i appContext@AppContext {..} fixedNow dirty tals = do
     now    <- maybe (unNow <$> thisInstant) pure fixedNow
     latest <- DB.roTxT database DB.getLatestVersion
+    (scopes, _) <- revalidationScopes appContext now dirty tals
     (vs, _) <- timedRound i $ 
-                runValidation appContext (nextWorldVersion latest now) tals mempty
+                runValidation appContext (nextWorldVersion latest now) tals scopes
     let _ = vs :: ValidationState
     pure ()
 
