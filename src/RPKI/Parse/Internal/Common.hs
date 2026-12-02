@@ -256,15 +256,13 @@ validateRpkiName which (DistinguishedName elements) = do
         [cn] -> do
             printableString "commonName" cn
             let len = BS.length $ getCharacterStringRawData cn
-            unless (validLength len) $
-                if len == hexEncodedRsaSpkiLength
-                    -- Very old Krill versions put the hex-encoded SPKI into the commonName
-                    -- instead of its hash, there are still objects like that around
-                    -- (fixed by https://github.com/NLnetLabs/rpki-rs/pull/165 and
-                    -- https://github.com/NLnetLabs/krill/pull/704). Accept them like rpki-client does.
-                    then vWarn $ InvalidName which $ lengthProblem "commonName" len
-                                    <> ", accepted as a hex-encoded RSA public key"
-                    else invalid $ lengthProblem "commonName" len
+            -- Very old Krill versions put the hex-encoded SPKI into the commonName
+            -- instead of its hash, there are still about 900 objects like that around
+            -- (fixed by https://github.com/NLnetLabs/rpki-rs/pull/165 and
+            -- https://github.com/NLnetLabs/krill/pull/704). Accept them silently,
+            -- like rpki-client does (it only complains with -vv).
+            unless (validLength len || len == hexEncodedRsaSpkiLength) $
+                invalid $ lengthProblem "commonName" len
         _    -> invalid "duplicate commonName"
 
     case [ s | (oid, s) <- elements, oid == id_at_serialNumber ] of
