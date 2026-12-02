@@ -57,6 +57,8 @@ import           RPKI.Validation.TopDown
                 , validateCa
                 , validateManifests
                 , validatePartially
+                , validateRounds
+                , RunOutcome (..)
                 )
 import           RPKI.Validation.TopDown.Bucket
 import           RPKI.Validation.TopDown.Partial
@@ -119,6 +121,8 @@ partialRunGroup =
         , HU.testCase "Keeps a child only if it would be entered the way it was" shouldKeepChildEnteredTheSameWay
         , HU.testCase "Starts from the parent of a CA that doesn't claim its key" shouldEscalateToParent
         , HU.testCase "Leaves a key with the certificate that claimed it" shouldLeaveKeyWithItsOwner
+        , HU.testCase "Gives a claimant the key when its owner is gone, in a partial run" (shouldGiveKeyToClaimant True)
+        , HU.testCase "Gives a claimant the key when its owner is gone, in a full run" (shouldGiveKeyToClaimant False)
         ]
 
 
@@ -893,6 +897,39 @@ shouldLeaveKeyWithItsOwner =
             mempty (goneBuckets ownedByAnother (Set.singleton rootSki) mempty)
 
 
+-- | §3.3: the bucket of the child is claimed by another certificate, which 
+-- isn't under the root anymore, as if the child got a new certificate. The 
+-- certificate of the child waits for the key until the bucket is gone, and 
+-- then claims it in a follow-up round. It all ends as a full run without 
+-- stored buckets.
+shouldGiveKeyToClaimant :: Bool -> HU.Assertion
+shouldGiveKeyToClaimant partially =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        let replaced = stored & ix childSki . #certKey .~ rootRoa
+            scope = if partially then SomeCas (Set.singleton rootSki) else WholeTa
+
+        (topDownContext, _) <- newTestTopDownContextAt appContext fixtureTime
+        taCert <- case root of
+                    CaFull c -> pure c
+                    other    -> HU.assertFailure ("Not a certificate: " <> show other)
+        repos <- either (HU.assertFailure . show) pure $ 
+                    getPublicationPointsFromWellStructuredCert $ taCert ^. #payload
+        (r, _) <- runValidatorIO (newScopes "test") $
+                    validateRounds appContext (topDownContext & #storedBuckets .~ replaced) repos taCert scope mempty
+
+        full <- fullRun appContext tree fixtureTime
+        let byKey = Map.fromList . map (\b -> (b ^. #key . #ski, b))
+        case r of
+            Right outcome -> do
+                HU.assertEqual "The buckets of a full run" (byKey full) (byKey $ outcome ^. #produced)
+                HU.assertEqual "Nothing is gone" 
+                    (if partially then Just mempty else Nothing) (outcome ^. #gone)
+                HU.assertEqual "Nobody is waiting" mempty (outcome ^. #claimants)
+            Left e -> HU.assertFailure $ "Failed: " <> show e
+
+
 -- | The buckets of a full run of the tree
 fullRun :: AppContext -> BucketTree -> Instant -> IO [CaBucket]
 fullRun appContext BucketTree {..} now = do
@@ -910,7 +947,7 @@ fullRunOfTree appContext tree = do
     bases <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] mempty
     let version = nextWorldVersion ((^. #headVersion) =<< Map.lookup ta bases) fixtureTime
     void $ DB.rwTx db $ \tx -> DB.saveBuckets tx version $ 
-                DB.prepareBucketWrites bases $ Map.singleton ta $ AllBuckets buckets
+                DB.prepareBucketWrites bases $ Map.singleton ta (AllBuckets buckets, mempty)
     current <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] (Set.singleton ta)
     pure $ maybe mempty (^. #buckets) $ Map.lookup ta current
 

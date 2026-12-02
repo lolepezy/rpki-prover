@@ -98,6 +98,17 @@ bucketsOf = \case
     AllBuckets bs    -> bs
     SomeBuckets bs _ -> bs
 
+-- | A certificate that didn't get its key because another one has it (§3.3).
+-- It gets a turn when the bucket of that one is gone.
+data Claimant = Claimant {
+        ski       :: SKI,
+        certKey   :: ObjectKey,
+        -- | The CA it was validated from, to validate again for it to claim
+        parentSki :: SKI
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
 -- | How a TA is validated (§3.4)
 data RevalidationScope 
     = WholeTa 

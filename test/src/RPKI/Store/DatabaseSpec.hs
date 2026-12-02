@@ -43,7 +43,7 @@ import           RPKI.Store.Database               (DB(..), Tx(..), roTx, rwTx)
 import qualified RPKI.Store.Database               as DB
 import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
-import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..),
+import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
                                                    bucketContentHash)
 import           RPKI.BucketIndex                 (applyBucketChanges, loadBucketIndex)
 import           RPKI.Workflow                    (catchUpBucketIndex)
@@ -1616,13 +1616,13 @@ shouldRefuseStaleBucketWrites io = do
 
     staleBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
     saved1 <- rwTx db $ \tx -> DB.saveBuckets tx v1 $ DB.prepareBucketWrites staleBases $
-                Map.fromList [(ripe, AllBuckets [testBucket ripe 1 1]), (apnic, AllBuckets [testBucket apnic 1 1])]
+                Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 1], mempty)), (apnic, (AllBuckets [testBucket apnic 1 1], mempty))]
     HU.assertEqual "Both are written" (DB.SavedBuckets 2 0 []) saved1
 
     -- The base of ripe is stale, apnic's is fresh
     freshBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [apnic] mempty
     saved2 <- rwTx db $ \tx -> DB.saveBuckets tx v2 $ DB.prepareBucketWrites (freshBases <> staleBases) $
-                Map.fromList [(ripe, AllBuckets [testBucket ripe 1 2]), (apnic, AllBuckets [testBucket apnic 1 2])]
+                Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 2], mempty)), (apnic, (AllBuckets [testBucket apnic 1 2], mempty))]
     HU.assertEqual "Ripe is refused, apnic is written" (DB.SavedBuckets 1 1 [ripe]) saved2
     heads >>= HU.assertEqual "Only apnic moves on" [("apnic", v2), ("ripe", v1)]
 
@@ -1634,12 +1634,14 @@ shouldWritePartialBuckets io = do
     db <- io
     let ripe = TaName "ripe"
         skiOf n = testBucket ripe n 1 ^. #key . #ski
+        claimant = Claimant (skiOf 2) (ObjectKey $ asKey 77) (skiOf 1)
     void $ saveTestBuckets db (asVersion 100) ripe [testBucket ripe 1 1, testBucket ripe 2 1, testBucket ripe 3 1]
 
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
     -- 1 isn't validated, 2 is and changes, 3 is gone and 4 was never there
     saved <- rwTx db $ \tx -> DB.saveBuckets tx (asVersion 200) $ DB.prepareBucketWrites bases $
-                Map.singleton ripe $ SomeBuckets [testBucket ripe 2 2] (Set.fromList [skiOf 3, skiOf 4])
+                Map.singleton ripe (SomeBuckets [testBucket ripe 2 2] (Set.fromList [skiOf 3, skiOf 4]), 
+                                    Set.singleton claimant)
     HU.assertEqual "Two written, two closed" (DB.SavedBuckets 1 2 []) saved
 
     current <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
@@ -1651,6 +1653,8 @@ shouldWritePartialBuckets io = do
     HU.assertEqual "And their hashes"
         (Just $ testBucket ripe 2 2 ^. #contentHash)
         ((^. #contentHash) <$> Map.lookup (skiOf 2) buckets)
+    HU.assertEqual "And the claimants of the TA"
+        (Just $ Set.singleton claimant) ((^. #claimants) <$> Map.lookup ripe current)
 
     withoutDetails <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] mempty
     HU.assertEqual "Other TAs don't get the details" 
@@ -1691,7 +1695,7 @@ saveTestPayloads db version payloads = do
     let taNames = map fst $ perTA payloads
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx taNames mempty
     void $ rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $
-        Map.fromList [ (taName, AllBuckets [payloadBucket taName 1 p]) | (taName, p) <- perTA payloads ]
+        Map.fromList [ (taName, (AllBuckets [payloadBucket taName 1 p], mempty)) | (taName, p) <- perTA payloads ]
 
 withoutEmpty :: (Eq a, Monoid a) => PerTA a -> PerTA a
 withoutEmpty (PerTA m) = PerTA $ MonoidalMap.filter (/= mempty) m
@@ -1714,7 +1718,7 @@ payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash buc
 saveTestBuckets :: DB -> WorldVersion -> TaName -> [CaBucket] -> IO DB.SavedBuckets
 saveTestBuckets db version taName buckets = do
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [taName] mempty
-    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $ Map.singleton taName $ AllBuckets buckets
+    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $ Map.singleton taName (AllBuckets buckets, mempty)
 
 
 newVersions :: Int -> IO [WorldVersion]

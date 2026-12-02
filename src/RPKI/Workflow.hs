@@ -625,7 +625,8 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate scopes = do
     -- Hashing every bucket is done before the write transaction. A TA that 
     -- didn't finish has only some of its buckets, the stored ones stay.
     (bucketWrites, hashElapsed) <- timedMS $ do 
-        let writes = DB.prepareBucketWrites bucketBases $ Map.mapMaybe (^. #buckets) results
+        let writes = DB.prepareBucketWrites bucketBases $ 
+                        Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
         void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
         pure writes
 

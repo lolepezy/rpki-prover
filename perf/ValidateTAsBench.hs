@@ -304,7 +304,8 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     -- of the same moment can be saved too
     let saveVersion = nextWorldVersion (maximum $ Nothing : map (^. #headVersion) (Map.elems bases)) now
     wall0 <- getMonotonicTimeNSec
-    let writes = DB.prepareBucketWrites bases $ Map.mapMaybe (^. #buckets) results
+    let writes = DB.prepareBucketWrites bases $ 
+                    Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
     saved <- DB.rwTxT database $ \tx -> DB.saveBuckets tx saveVersion writes
     wall1 <- getMonotonicTimeNSec
     printf "          buckets=%d gone=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"

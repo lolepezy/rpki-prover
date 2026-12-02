@@ -7,7 +7,7 @@ module RPKI.Validation.TopDown.Context where
 
 import           Effectful
 import           Control.Concurrent.STM
-import           Control.Monad                    (unless)
+import           Control.Monad                    (when)
 import           Effectful.Error.Static           (Error)
 import           Effectful.Reader.Static          (Reader)
 import           Effectful.State.Static.Shared    (State)
@@ -67,6 +67,10 @@ data TopDownContext = TopDownContext {
         buckets                 :: IORef [CaBucket],
         -- | The current buckets of the TA, as the run read them at its start
         storedBuckets           :: Map SKI StoredBucket,
+        -- | The SKI of the CA this one is validated from, see `withCaBucket`
+        parentSki               :: Maybe SKI,
+        -- | Certificates that didn't get their key because another one has it
+        claimants               :: TVar (Set Claimant),
         -- | Only for a partial run (§3.4)
         partial                 :: Maybe PartialRun,
         overclaimingHappened    :: Bool,
@@ -91,8 +95,9 @@ data PartialRun = PartialRun {
         dirty :: Set SKI,
         -- | The CAs that were skipped, their buckets stay as they are
         kept    :: TVar (Set SKI),
-        -- | The objects this run was the first to visit. If the run starts
-        -- again, they are visited, and counted in buckets, again.
+        -- | The objects this run has visited. A bucket counts the objects
+        -- the run visits first in it: a run that starts again, or a follow-up 
+        -- round, counts them again, as a full run would.
         visited :: TVar (Set ObjectKey)
     }
     deriving stock (Generic)
@@ -156,6 +161,7 @@ newTopDownContext taName allTas =
                 overclaimingHappened = False       
                 storedBuckets = mempty
                 partial = Nothing
+                parentSki = Nothing
             interruptedByLimit      <- newTVar CanProceed                 
             treeSize                <- newTVar 0
             fetcheables             <- newTVar mempty                 
@@ -163,6 +169,7 @@ newTopDownContext taName allTas =
             visitedAkis             <- newTVar mempty
             snapshotCandidates      <- newTVar mempty
             pendingCas              <- newTVar 0
+            claimants               <- newTVar mempty
             pure $! TopDownContext {..}
 
 newAllTasTopDownContext :: MonadIO m =>
@@ -234,11 +241,21 @@ markAsUsed :: ValidatorIO es => TopDownContext -> ObjectKey -> Eff es ()
 markAsUsed TopDownContext { allTas = AllTasTopDownContext {..}, treeSize = taTreeSize, bucket, partial } k = 
     liftIO $ atomically $ do
         visited <- readTVar visitedKeys
-        unless (Set.member k visited) $ do
-            writeTVar visitedKeys $! Set.insert k visited
+        let new = not $ Set.member k visited
+        when new $ writeTVar visitedKeys $! Set.insert k visited
+        -- A partial run counts what it visits on its own
+        firstInRun <- case partial of
+            Nothing -> pure new
+            Just p  -> do 
+                visitedByRun <- readTVar $ p ^. #visited
+                if Set.member k visitedByRun 
+                    then pure False
+                    else do 
+                        writeTVar (p ^. #visited) $! Set.insert k visitedByRun
+                        pure True
+        when firstInRun $ do
             modifyTVar' taTreeSize (+ 1)
             modifyTVar' (bucket ^. #objectCount) (+ 1)
-            for_ partial $ \p -> modifyTVar' (p ^. #visited) (Set.insert k)
 
 -- | Also gives the key of the object, if it is in the cache
 markAsUsedByHash :: ValidatorIO es => 
@@ -290,7 +307,12 @@ withCaBucket :: ValidatorIO es =>
 withCaBucket topDownContext viaShortcut validate = do
     scopes  <- askScopes
     builder <- liftIO newBucketBuilder
-    (r, vs) <- runValidator scopes $ validate $ topDownContext & #bucket .~ builder
+    -- The bucket of the caller is the parent's, it has claimed a key 
+    -- before validating its children
+    parentSki <- fmap (\(T2 s _) -> s) <$> liftIO (readIORef $ topDownContext ^. #bucket . #claim)
+    (r, vs) <- runValidator scopes $ validate $ topDownContext 
+                    & #bucket .~ builder
+                    & #parentSki .~ parentSki
     liftIO (readIORef $ builder ^. #claim) >>= \case
         Nothing -> do
             liftIO $ mergeBuilderInto builder (topDownContext ^. #bucket)
@@ -299,9 +321,6 @@ withCaBucket topDownContext viaShortcut validate = do
             pure mempty
 
         Just (T2 ski certKey) -> do
-            -- The bucket of the caller is the parent's, it has claimed a key 
-            -- before validating its children
-            parentSki <- fmap (\(T2 s _) -> s) <$> liftIO (readIORef $ topDownContext ^. #bucket . #claim)
             manifest  <- liftIO $ readIORef $ builder ^. #manifest
             payloads  <- liftIO $ builtPayloads $ builder ^. #payloads
             (pps, nextChange, objectCount) <- liftIO $ atomically $ (,,)
@@ -372,24 +391,36 @@ keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
             viaShortcut       = True
         }
 
--- | Forget what a partial run has done, to start it again from other CAs.
--- What's been written to the shortcuts stays, it's what validation found.
+-- | Forget the buckets and the claims of a partial run, to start it again 
+-- from other CAs. What's been written to the shortcuts stays, it's what 
+-- validation found, and so do the objects marked as used and the publication 
+-- points found: they're used for the cache and for the limit on repositories,
+-- the TA's are put together from its buckets.
 restartRun :: MonadIO m => TopDownContext -> m ()
-restartRun TopDownContext { allTas = AllTasTopDownContext { visitedKeys }, .. } = liftIO $ do
+restartRun TopDownContext {..} = liftIO $ do
     writeIORef buckets []
     atomically $ do
         writeTVar interruptedByLimit CanProceed
         writeTVar treeSize 0
-        writeTVar fetcheables mempty
-        writeTVar rsyncPublicationPoints mempty
         writeTVar visitedAkis mempty
-        writeTVar snapshotCandidates mempty
-        writeTVar pendingCas 0
         for_ partial $ \p -> do
             writeTVar (p ^. #kept) mempty
-            visitedByRun <- readTVar $ p ^. #visited
-            modifyTVar' visitedKeys (`Set.difference` visitedByRun)
             writeTVar (p ^. #visited) mempty
+
+-- | A follow-up round of a run (§3.3) claims keys and counts its objects on 
+-- its own, and gives buckets of its own
+newRound :: MonadIO m => TopDownContext -> m TopDownContext
+newRound topDownContext = liftIO $ do
+    buckets <- newIORef []
+    atomically $ do
+        interruptedByLimit <- newTVar CanProceed
+        treeSize           <- newTVar 0
+        visitedAkis        <- newTVar mempty
+        pure $ topDownContext 
+            & #buckets .~ buckets
+            & #interruptedByLimit .~ interruptedByLimit
+            & #treeSize .~ treeSize
+            & #visitedAkis .~ visitedAkis
 
 -- | The repository is to be fetched from a snapshot next time.
 rememberSnapshotCandidate :: MonadIO m => TopDownContext -> RrdpURL -> Set Text -> m ()

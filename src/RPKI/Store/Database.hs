@@ -1119,7 +1119,9 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
 data BucketBase = BucketBase {
         -- | The last version that wrote the buckets of the TA, its head (C3)
         headVersion :: Maybe WorldVersion,
-        buckets     :: Map.Map SKI StoredBucket
+        buckets     :: Map.Map SKI StoredBucket,
+        -- | The certificates waiting for keys that others have (§3.3)
+        claimants   :: Set.Set Claimant
     }
     deriving stock (Show, Eq, Generic)
 
@@ -1130,7 +1132,9 @@ data BucketWrites = BucketWrites {
         changed :: [CaBucket],
         -- | Buckets that are gone: the ones a run of the whole TA didn't produce,
         -- or the ones a partial run found gone
-        deleted :: [SKI]
+        deleted :: [SKI],
+        -- | All the claimants of the TA after the run
+        claimants :: Set.Set Claimant
     }
     deriving stock (Show, Eq, Generic)
 
@@ -1175,7 +1179,10 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
                     |] (Only ta)
                 pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) Nothing)
                      | (ski, certKey, parentSki, hash, nextChange) <- rows ]
-        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList buckets))
+        claimants <- query conn 
+            "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
+        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList buckets) 
+                        (Set.fromList [ Claimant ski certKey parentSki | (ski, certKey, parentSki) <- claimants ]))
   where
     nextChangeOf :: Int64 -> EarliestValidityChange
     nextChangeOf = EarliestValidityChange . Instant
@@ -1196,19 +1203,23 @@ getCaShortcutByKey (Tx conn) key = liftIO $ do
         _                           -> Nothing
 
 -- | Done before the write transaction. An unchanged bucket isn't written (§3.5).
-prepareBucketWrites :: Map.Map TaName BucketBase -> Map.Map TaName TaBuckets -> Map.Map TaName BucketWrites
-prepareBucketWrites bases = Map.mapWithKey $ \taName taBuckets -> let
-        BucketBase {..} = Map.findWithDefault (BucketBase Nothing mempty) taName bases
+prepareBucketWrites :: Map.Map TaName BucketBase 
+                    -> Map.Map TaName (TaBuckets, Set.Set Claimant) 
+                    -> Map.Map TaName BucketWrites
+prepareBucketWrites bases = Map.mapWithKey $ \taName (taBuckets, newClaimants) -> let
+        BucketBase {..} = Map.findWithDefault (BucketBase Nothing mempty mempty) taName bases
         changedOf = filter $ \b -> 
             fmap (.contentHash) (Map.lookup (b ^. #key . #ski) buckets) /= Just (b ^. #contentHash)
     in case taBuckets of 
         AllBuckets produced -> let 
                 producedKeys = Set.fromList [ b ^. #key . #ski | b <- produced ]
-            in BucketWrites headVersion (changedOf produced) $
-                    filter (`Set.notMember` producedKeys) $ Map.keys buckets
+            in BucketWrites headVersion (changedOf produced) 
+                    (filter (`Set.notMember` producedKeys) $ Map.keys buckets)
+                    newClaimants
         SomeBuckets validated gone -> 
-            BucketWrites headVersion (changedOf validated) $
-                filter (`Map.member` buckets) $ Set.toList gone
+            BucketWrites headVersion (changedOf validated) 
+                (filter (`Map.member` buckets) $ Set.toList gone)
+                newClaimants
 
 -- | Write the buckets of a version, in the transaction that saves the version.
 --
@@ -1228,6 +1239,11 @@ saveBuckets (Tx conn) version writes = liftIO $
                     insert ta bucket
                     pure n
                 gone <- forM deleted $ closeRow ta
+                execute conn "DELETE FROM ca_claimants WHERE ta_name = ?" (Only ta)
+                forM_ claimants $ \Claimant {..} -> 
+                    execute conn 
+                        "INSERT OR REPLACE INTO ca_claimants (ta_name, ski, cert_key, parent_ski) VALUES (?, ?, ?, ?)" 
+                        (ta, ski, certKey, parentSki)
                 execute conn "INSERT OR REPLACE INTO ta_sync (ta_name, version) VALUES (?, ?)" (ta, version)
                 pure $ SavedBuckets (length changed) (sum replaced + sum gone) []
   where
