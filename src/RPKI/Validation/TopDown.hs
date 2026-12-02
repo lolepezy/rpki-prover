@@ -1330,6 +1330,10 @@ validateChildObject
                 _   -> makeChildWithIssues childKey fileName caCert
 
         validCaChild childCert = do
+            -- The certificate is an object of the parent's manifest, so it's
+            -- counted in the parent's bucket, as it is for a child from its 
+            -- shortcut (`collectPayloads`)
+            markAsUsed topDownContext childKey
             scopes <- askScopes
             {-
                 Note that recursive validation of the child CA happens in the separate
