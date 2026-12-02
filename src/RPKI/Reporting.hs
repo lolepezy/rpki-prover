@@ -165,11 +165,11 @@ data ValidationError =  SPKIMismatch SPKI SPKI |
                         CertValidityPeriodInvalid |
                         TimeNotRepresentable Text |
                         SerialNumberOutOfBounds Text |
+                        -- Which name (subject, issuer or CRL issuer), then what is wrong with it
+                        InvalidName Text Text |
                         ReferentialIntegrityError Text |
                         -- The number of the manifest, then the one of the newer manifest
-                        NewerManifestExists Serial Serial |
-                        -- The ASNs of a router certificate that its CA doesn't have,
-                        -- then the ones the CA has
+                        NewerManifestExists Serial Serial |                        
                         BGPCertAsnsNotInResourceSet [ASN] [AsResource]
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary, NFData)

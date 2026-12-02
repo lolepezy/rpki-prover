@@ -228,6 +228,84 @@ parseSignature = getNext >>= \case
     BitString (BitArray _ sig) -> pure $ SignatureValue $ toShortBS sig
     s                          -> throwParseError $ "Unknown signature value : " <> show s
 
+id_at_commonName, id_at_serialNumber :: OID
+id_at_commonName   = [2, 5, 4, 3]
+id_at_serialNumber = [2, 5, 4, 5]
+
+{- | Validate the subject or issuer name of a certificate, or the issuer name of a CRL.
+
+  * Only commonName and serialNumber are allowed, https://www.rfc-editor.org/rfc/rfc6487#section-4.5
+    (section 4.4 for the issuer and section 5 for the CRL issuer refer to the same rules).
+  * There must be exactly one commonName and at most one serialNumber.
+  * Both must be PrintableString, https://www.rfc-editor.org/rfc/rfc6487#section-4.4
+    for commonName and X.520 for serialNumber.
+  * Both must be 1 to 64 octets long, https://www.rfc-editor.org/rfc/rfc5280#appendix-A.
+
+  The same set of checks as rpki-client does since
+  https://github.com/openbsd/src/commit/928de58e935f774276d548a7899bcabadfd1ee73
+-}
+validateRpkiName :: Validator es => Text -> DistinguishedName -> Eff es ()
+validateRpkiName which (DistinguishedName elements) = do
+    let unexpected = [ oid | (oid, _) <- elements, oid `notElem` [id_at_commonName, id_at_serialNumber] ]
+    unless (null unexpected) $
+        invalid $ "unexpected attribute(s) " <> Text.intercalate ", " (map fmtOid unexpected)
+                <> ", only commonName and serialNumber are allowed"
+
+    case [ s | (oid, s) <- elements, oid == id_at_commonName ] of
+        []   -> invalid "commonName is missing"
+        [cn] -> do
+            printableString "commonName" cn
+            let len = BS.length $ getCharacterStringRawData cn
+            unless (validLength len) $
+                if len == hexEncodedRsaSpkiLength
+                    -- Very old Krill versions put the hex-encoded SPKI into the commonName
+                    -- instead of its hash, there are still objects like that around
+                    -- (fixed by https://github.com/NLnetLabs/rpki-rs/pull/165 and
+                    -- https://github.com/NLnetLabs/krill/pull/704). Accept them like rpki-client does.
+                    then vWarn $ InvalidName which $ lengthProblem "commonName" len
+                                    <> ", accepted as a hex-encoded RSA public key"
+                    else invalid $ lengthProblem "commonName" len
+        _    -> invalid "duplicate commonName"
+
+    case [ s | (oid, s) <- elements, oid == id_at_serialNumber ] of
+        []   -> pure ()
+        [sn] -> do
+            printableString "serialNumber" sn
+            let len = BS.length $ getCharacterStringRawData sn
+            unless (validLength len) $ invalid $ lengthProblem "serialNumber" len
+        _    -> invalid "duplicate serialNumber"
+  where
+    invalid :: Validator es => Text -> Eff es ()
+    invalid = vError . InvalidName which
+
+    -- RFC 5280, Appendix A: SIZE (1..ub-common-name) and SIZE (1..ub-serial-number), both 64
+    validLength len = len >= 1 && len <= 64
+
+    -- An RSA SPKI is a 2048 bit public key with a padding octet and the 65537 exponent,
+    -- i.e. SEQUENCE { INTEGER { 257 octets } INTEGER { 3 octets } }, which is
+    -- 270 octets = 3 tag octets + 7 length octets + 260 data octets, 540 in hex.
+    hexEncodedRsaSpkiLength = 540
+
+    lengthProblem attr len = attr <> " length " <> Text.pack (show len) <> " is not in [1, 64]"
+
+    printableString :: Validator es => Text -> ASN1CharacterString -> Eff es ()
+    printableString attr ASN1CharacterString {..} = do
+        unless (characterEncoding == Printable) $
+            invalid $ attr <> " is " <> Text.pack (show characterEncoding) <> "String, must be PrintableString"
+        forM_ (List.find (not . isPrintableOctet) $ BS.unpack getCharacterStringRawData) $ \c ->
+            invalid $ attr <> " contains character " <> Text.pack (show (chr $ fromIntegral c))
+                    <> " that is not allowed in PrintableString"
+
+    fmtOid = Text.intercalate "." . map (Text.pack . show)
+
+-- | X.680, 41.4, Table 10.
+isPrintableOctet :: Word8 -> Bool
+isPrintableOctet c =
+       (c >= 0x41 && c <= 0x5A)    -- A-Z
+    || (c >= 0x61 && c <= 0x7A)    -- a-z
+    || (c >= 0x30 && c <= 0x39)    -- 0-9
+    || c `BS.elem` " '()+,-./:=?"
+
 unifyCert :: SignedExact X509.Certificate -> CertificateWithSignature
 unifyCert signedExact = CertificateWithSignature {
         cwsX509certificate = signedObject signed,

@@ -452,6 +452,9 @@ toValidationMessage = \case
       SerialNumberOutOfBounds t ->
         [i|Certificate serial number is out of bounds: #{t}.|]
 
+      InvalidName which problem ->
+        [i|Invalid #{which} name: #{problem}.|]
+
       ReferentialIntegrityError message -> [i|Referential integrity problem: #{message}.|]
 
       NewerManifestExists mftNumber newerMftNumber ->
