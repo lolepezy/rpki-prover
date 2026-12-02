@@ -13,12 +13,16 @@ import           Control.Lens
 import           GHC.Generics
 
 import           Data.IORef
+import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
+import           Data.Monoid                      (Sum (..))
+import           Data.Monoid.Generic
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import           Data.Tuple.Strict
 
 import           RPKI.Domain
+import           RPKI.Metrics.Metrics             (GroupedMetric (..), groupedValidationMetric)
 import           RPKI.Reporting
 import           RPKI.Repository
 import           RPKI.Resources.Types
@@ -97,6 +101,36 @@ data CaBucket = CaBucket {
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
 
+
+-- | What the main process needs of a bucket besides its payloads: what to
+-- fetch, when it changes next, and what Prometheus counts. A TA's is the one
+-- of its buckets put together (§3.6).
+data BucketSummary = BucketSummary {
+        fetcheables            :: Fetcheables,
+        rsyncPublicationPoints :: Set RsyncURL,
+        pendingCas             :: Sum Int,
+        nextChange             :: EarliestValidityChange,
+        metricsByTa            :: MonoidalMap TaName ValidationMetric,
+        metricsByRepository    :: MonoidalMap RpkiURL ValidationMetric
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving Semigroup via GenericSemigroup BucketSummary
+    deriving Monoid    via GenericMonoid BucketSummary
+
+bucketSummary :: BucketPPs -> EarliestValidityChange -> Metrics -> BucketSummary
+bucketSummary pps nextChange metrics = BucketSummary {
+        fetcheables            = pps ^. #fetcheables,
+        rsyncPublicationPoints = pps ^. #rsyncPublicationPoints,
+        pendingCas             = Sum $ pps ^. #pendingCas,
+        nextChange             = nextChange,
+        metricsByTa            = countsOnly <$> grouped ^. #byTa,
+        metricsByRepository    = countsOnly <$> grouped ^. #byRepository
+    }
+  where
+    grouped = groupedValidationMetric metrics
+    -- What Prometheus has, the counts
+    countsOnly :: ValidationMetric -> ValidationMetric
+    countsOnly m = m & #totalTimeMs .~ mempty & #validatedBy .~ mempty
 
 -- | What a run gives for the buckets of a TA
 data TaBuckets 

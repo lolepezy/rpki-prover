@@ -10,8 +10,13 @@ import           Control.Lens
 
 import           GHC.Generics
 
+import           Data.List                        (foldl')
 import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
+import           Data.Map.Monoidal.Strict         (MonoidalMap)
+import qualified Data.Map.Monoidal.Strict         as MonoidalMap
+import           Data.Maybe                       (fromMaybe)
+import           Data.Monoid                      (Sum (..))
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import qualified Data.Vector.Unboxed              as VU
@@ -19,15 +24,19 @@ import qualified Data.Vector.Unboxed              as VU
 import           RPKI.AppTypes
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
+import           RPKI.Reporting                   (ValidationMetric (..))
+import           RPKI.Repository                  (Fetcheables (..))
 import           RPKI.RTR.UniqueVrps              (countUniqueVrps, toUniqueVrps)
-import           RPKI.Validation.TopDown.Bucket   (BucketKey (..))
+import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketSummary (..))
 
 
--- | The part of the payloads of a bucket, or of a TA, that RTR serves.
+-- | The part of the payloads of a bucket, or of a TA, that RTR serves, and
+-- when it changes next.
 data RtrBucket = RtrBucket {
-        vrps   :: Vrps,
-        aspas  :: Set Aspa,
-        bgpSec :: Set BGPSecPayload
+        vrps       :: Vrps,
+        aspas      :: Set Aspa,
+        bgpSec     :: Set BGPSecPayload,
+        nextChange :: EarliestValidityChange
     }
     deriving stock (Show, Eq, Generic)
 
@@ -40,9 +49,55 @@ data BucketSlice = BucketSlice {
         offset6 :: {-# UNPACK #-} Int,
         count6  :: {-# UNPACK #-} Int,
         aspas   :: Set Aspa,
-        bgpSec  :: Set BGPSecPayload
+        bgpSec  :: Set BGPSecPayload,
+        nextChange :: {-# UNPACK #-} EarliestValidityChange
     }
     deriving stock (Show, Eq, Generic)
+
+-- | What the main process keeps of the buckets of a TA besides their payloads
+-- (§3.6): counted, so that the old summary of a changed bucket can be taken 
+-- out. Kept per bucket, the URLs and the metrics would take more memory than
+-- the VRPs.
+data TaTotals = TaTotals {
+        -- | A primary repository, alone and with each of its fallbacks
+        fetcheables            :: Map (RpkiURL, Maybe RpkiURL) Int,
+        rsyncPublicationPoints :: Map RsyncURL Int,
+        pendingCas             :: Int,
+        metricsByTa            :: MonoidalMap TaName ValidationMetric,
+        metricsByRepository    :: MonoidalMap RpkiURL ValidationMetric
+    }
+    deriving stock (Show, Eq, Generic)
+
+emptyTotals :: TaTotals
+emptyTotals = TaTotals mempty mempty 0 mempty mempty
+
+-- | Count a bucket's summary in, 1, or out, -1
+countSummary :: Int -> BucketSummary -> TaTotals -> TaTotals
+countSummary n s t = TaTotals {
+        fetcheables            = counted (t ^. #fetcheables)
+                                    [ (primary, fallback) 
+                                    | (primary, fallbacks) <- MonoidalMap.toList $ unFetcheables $ s ^. #fetcheables
+                                    , fallback <- Nothing : map Just (Set.toList fallbacks) ],
+        rsyncPublicationPoints = counted (t ^. #rsyncPublicationPoints) (Set.toList $ s ^. #rsyncPublicationPoints),
+        pendingCas             = t ^. #pendingCas + n * getSum (s ^. #pendingCas),
+        metricsByTa            = summed (t ^. #metricsByTa) (s ^. #metricsByTa),
+        metricsByRepository    = summed (t ^. #metricsByRepository) (s ^. #metricsByRepository)
+    }
+  where
+    counted :: Ord k => Map k Int -> [k] -> Map k Int
+    counted = foldl' $ \m k -> Map.alter (nonZero . (+ n) . fromMaybe 0) k m
+    nonZero c = if c == 0 then Nothing else Just c
+
+    summed :: Ord k => MonoidalMap k ValidationMetric -> MonoidalMap k ValidationMetric -> MonoidalMap k ValidationMetric
+    summed m add = MonoidalMap.filter (/= mempty) $ m <> fmap scaled add
+
+    scaled m = m & #vrpCounter %~ times & #uniqueVrpNumber %~ times
+                 & #validCertNumber %~ times & #validRoaNumber %~ times
+                 & #validSplNumber %~ times & #validMftNumber %~ times
+                 & #validCrlNumber %~ times & #validGbrNumber %~ times
+                 & #validAspaNumber %~ times & #validBgpNumber %~ times
+                 & #mftShortcutNumber %~ times & #totalTimeMs %~ (* fromIntegral n)
+    times c = c * fromIntegral n
 
 data BucketIndex = BucketIndex {
         -- | The version whose buckets it has, Nothing until it's loaded (C2)
@@ -52,31 +107,50 @@ data BucketIndex = BucketIndex {
         perTa   :: Map TaName RtrBucket,
         -- | The number of unique VRPs of every TA, for the metrics. Counting
         -- them sorts the VRPs, so it's done for the TAs that change only.
-        uniqueCounts :: Map TaName Int
+        uniqueCounts :: Map TaName Int,
+        totals       :: Map TaName TaTotals
     }
     deriving stock (Show, Eq, Generic)
 
 emptyBucketIndex :: BucketIndex
-emptyBucketIndex = BucketIndex Nothing mempty mempty mempty
+emptyBucketIndex = BucketIndex Nothing mempty mempty mempty mempty
+
+-- | What the buckets of a TA have, nothing if it has none
+taSummary :: BucketIndex -> TaName -> BucketSummary
+taSummary idx ta = BucketSummary {
+        fetcheables            = Fetcheables $ MonoidalMap.fromListWith (<>) 
+                                    [ (primary, maybe mempty Set.singleton fallback) 
+                                    | (primary, fallback) <- Map.keys $ totals ^. #fetcheables ],
+        rsyncPublicationPoints = Map.keysSet $ totals ^. #rsyncPublicationPoints,
+        pendingCas             = Sum $ totals ^. #pendingCas,
+        nextChange             = maybe mempty (^. #nextChange) $ Map.lookup ta $ idx ^. #perTa,
+        metricsByTa            = totals ^. #metricsByTa,
+        metricsByRepository    = totals ^. #metricsByRepository
+    }
+  where
+    totals = Map.findWithDefault emptyTotals ta $ idx ^. #totals
 
 -- | VRPs are packed when they come in: they take a fraction of the memory of
 -- ROAs, and putting a TA together is then a concatenation of vectors.
 --
 -- A ROA is on the manifest of the CA that signed it, so a ROA is in one bucket
 -- of a TA, and the VRPs of the buckets don't need deduplicating by ROA.
-toRtrBucket :: Payloads -> RtrBucket
+toRtrBucket :: Payloads -> EarliestValidityChange -> RtrBucket
 toRtrBucket p = RtrBucket (toVrps $ p ^. #roas) (p ^. #aspas) (p ^. #bgpCerts)
 
 -- | Apply what changed after the version of the index: buckets that are new or
--- different, and buckets that are gone. Gives the TAs that changed.
+-- different, buckets that are gone, and the summaries the buckets had at the 
+-- version of the index that these replace or delete. Gives the TAs that changed.
 applyBucketChanges :: Maybe WorldVersion
-                   -> [(BucketKey, Payloads)]
+                   -> [(BucketKey, Payloads, BucketSummary)]
                    -> [BucketKey]
+                   -> [(BucketKey, BucketSummary)]
                    -> BucketIndex
                    -> (BucketIndex, Set TaName)
-applyBucketChanges newVersion changed deleted idx = (idx', Map.keysSet assembled)
+applyBucketChanges newVersion changed deleted replaced idx = (idx', Map.keysSet assembled)
   where
-    changedByTa = Map.fromListWith (<>) [ (ta, Map.singleton ski $ toRtrBucket p) | (BucketKey ta ski, p) <- changed ]
+    changedByTa = Map.fromListWith (<>) [ (ta, Map.singleton ski $ toRtrBucket p (s ^. #nextChange)) 
+                                        | (BucketKey ta ski, p, s) <- changed ]
     deletedByTa = Map.fromListWith (<>) [ (ta, Set.singleton ski) | BucketKey ta ski <- deleted ]
 
     -- A TA that has lost all of its buckets stays, with nothing in it
@@ -92,28 +166,36 @@ applyBucketChanges newVersion changed deleted idx = (idx', Map.keysSet assembled
 
     changedPerTa = Map.map fst assembled
 
+    -- The old summaries out, the new ones in
+    totals' = foldl' (\ts (ta, n, s) -> Map.alter (Just . countSummary n s . fromMaybe emptyTotals) ta ts)
+                (idx ^. #totals) $
+                [ (ta, -1, s) | (BucketKey ta _, s) <- replaced ] <> 
+                [ (ta, 1, s)  | (BucketKey ta _, _, s) <- changed ]
+
     idx' = BucketIndex {
             version = maybe (idx ^. #version) Just newVersion,
             buckets = Map.union (Map.map snd assembled) (idx ^. #buckets),
             perTa   = Map.union changedPerTa (idx ^. #perTa),
             uniqueCounts = Map.union (Map.map (countUniqueVrps . toUniqueVrps . (.vrps)) changedPerTa)
-                                     (idx ^. #uniqueCounts)
+                                     (idx ^. #uniqueCounts),
+            totals  = totals'
         }
 
 -- | All the current buckets, when there's no version to apply changes after
-loadBucketIndex :: Maybe WorldVersion -> [(BucketKey, Payloads)] -> BucketIndex
+loadBucketIndex :: Maybe WorldVersion -> [(BucketKey, Payloads, BucketSummary)] -> BucketIndex
 loadBucketIndex newVersion current =
-    fst $ applyBucketChanges newVersion current [] emptyBucketIndex
+    fst $ applyBucketChanges newVersion current [] [] emptyBucketIndex
 
 emptyRtrBucket :: RtrBucket
-emptyRtrBucket = RtrBucket mempty mempty mempty
+emptyRtrBucket = RtrBucket mempty mempty mempty mempty
 
 sliceOf :: RtrBucket -> BucketSlice -> RtrBucket
 sliceOf ta BucketSlice {..} = RtrBucket {
         vrps   = Vrps (VU.slice offset4 count4 $ ta ^. #vrps . #packed4)
                       (VU.slice offset6 count6 $ ta ^. #vrps . #packed6),
-        aspas  = aspas,
-        bgpSec = bgpSec
+        aspas      = aspas,
+        bgpSec     = bgpSec,
+        nextChange = nextChange
     }
 
 -- | Put the buckets of a TA together, and tell where each of them is in it
@@ -124,16 +206,18 @@ assembleTa bs = (taBucket, Map.fromDistinctAscList slices)
     taBucket = RtrBucket {
             vrps   = Vrps (VU.concat [ b ^. #vrps . #packed4 | (_, b) <- elems ])
                           (VU.concat [ b ^. #vrps . #packed6 | (_, b) <- elems ]),
-            aspas  = Set.unions $ map ((.aspas) . snd) elems,
-            bgpSec = Set.unions $ map ((.bgpSec) . snd) elems
+            aspas      = Set.unions $ map ((.aspas) . snd) elems,
+            bgpSec     = Set.unions $ map ((.bgpSec) . snd) elems,
+            nextChange = foldMap ((.nextChange) . snd) elems
         }
 
     slices = zipWith3
         (\(ski, b) o4 o6 -> (ski, BucketSlice {
                 offset4 = o4, count4 = VU.length $ b ^. #vrps . #packed4,
                 offset6 = o6, count6 = VU.length $ b ^. #vrps . #packed6,
-                aspas   = b ^. #aspas,
-                bgpSec  = b ^. #bgpSec
+                aspas      = b ^. #aspas,
+                bgpSec     = b ^. #bgpSec,
+                nextChange = b ^. #nextChange
             }))
         elems (offsets (.packed4)) (offsets (.packed6))
 

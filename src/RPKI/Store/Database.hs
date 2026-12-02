@@ -167,7 +167,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 74
+currentDatabaseVersion = 75
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1187,16 +1187,16 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
                 rows <- query conn
                     [sql|
                         SELECT ski, cert_key, parent_ski, content_hash, next_change, 
-                               mft_key, crl_key, mft_digest, crl_digest, entry, state, pps
+                               mft_key, crl_key, mft_digest, crl_digest, entry, state, metrics, pps
                         FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
                     |] (Only ta)
                 pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
                                 (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $
                                 BucketDetails (deserialiseCompressed entry)
-                                              (maybe mempty deserialiseCompressed state)
+                                              (stateOf state metrics)
                                               (deserialiseCompressed pps))
                      | ((ski, certKey, parentSki, hash, nextChange) 
-                            :. (mftKey, crlKey, mftDigest, crlDigest, entry, state, pps)) <- rows ]
+                            :. (mftKey, crlKey, mftDigest, crlDigest, entry, state, metrics, pps)) <- rows ]
             else do
                 rows <- query conn
                     [sql|
@@ -1218,6 +1218,10 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
 
     manifestOf mftKey crlKey mftDigest crlDigest = 
         BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
+
+    stateOf :: Maybe BS.ByteString -> Maybe BS.ByteString -> ValidationState
+    stateOf state metrics = maybe mempty deserialiseCompressed state
+                                & typed @Metrics .~ maybe mempty deserialiseCompressed metrics
 
 -- | The keys whose CAs issued certificates with this SKI. A key without a 
 -- bucket is under one of them, if it's anywhere (§3.4, step 2).
@@ -1326,10 +1330,10 @@ saveBuckets (Tx conn) version writes = liftIO $ do
                 INSERT INTO ca_buckets
                     (ta_name, ski, valid_from, valid_to, parent_ski, cert_key, mft_key, crl_key,
                      mft_digest, crl_digest, entry, next_change, object_count, content_hash,
-                     roas, aspas, spls, bgps, gbrs, state, pps)
+                     roas, aspas, spls, bgps, gbrs, state, metrics, pps)
                 VALUES (:ta_name, :ski, :valid_from, NULL, :parent_ski, :cert_key, :mft_key, :crl_key,
                         :mft_digest, :crl_digest, :entry, :next_change, :object_count, :content_hash,
-                        :roas, :aspas, :spls, :bgps, :gbrs, :state, :pps)
+                        :roas, :aspas, :spls, :bgps, :gbrs, :state, :metrics, :pps)
             |]
             [ ":ta_name"      := ta
             , ":ski"          := key ^. #ski
@@ -1349,7 +1353,8 @@ saveBuckets (Tx conn) version writes = liftIO $ do
             , ":spls"         := nonEmpty (payloads ^. #spls)
             , ":bgps"         := nonEmpty (payloads ^. #bgpCerts)
             , ":gbrs"         := nonEmpty (payloads ^. #gbrs)
-            , ":state"        := nonEmpty state
+            , ":state"        := nonEmpty (state & typed @Metrics .~ mempty)
+            , ":metrics"      := nonEmpty (state ^. typed @Metrics)
             , ":pps"          := serialiseCompressed pps
             ]
 
@@ -1366,10 +1371,13 @@ getBucketHashesAt (Tx conn) version = liftIO $ do
 -- | What changed in the buckets of the active TAs after a version (§3.6, C2).
 data BucketChanges = BucketChanges {
         -- | Current buckets with content newer than the version, with the 
-        -- payloads that RTR serves (ROAs, ASPAs and BGPsec certificates)
-        changed :: [(BucketKey, Hash, Payloads)],
+        -- payloads that RTR serves (ROAs, ASPAs and BGPsec certificates) and
+        -- what else the main process needs of them
+        changed :: [(BucketKey, Hash, Payloads, BucketSummary)],
         -- | Buckets deleted after it
         deleted :: [BucketKey],
+        -- | The summaries that the buckets replaced or deleted after it had then
+        replaced :: [(BucketKey, BucketSummary)],
         -- | The version all this is up to: the last one that wrote buckets
         upTo    :: Maybe WorldVersion
     }
@@ -1388,7 +1396,8 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
             upTo <- listToMaybe . mapMaybe fromOnly <$> query_ conn "SELECT MAX(version) FROM ta_sync"
             changed <- queryNamed conn
                 [sql|
-                    SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps FROM ca_buckets b
+                    SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps,
+                           b.pps, b.next_change, b.metrics FROM ca_buckets b
                     JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
                     WHERE b.valid_to IS NULL AND b.valid_from > :since
                 |] [":since" := fromMaybe (asVersion minBound) since]
@@ -1402,14 +1411,28 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
                           AND NOT EXISTS (SELECT 1 FROM ca_buckets c
                                           WHERE c.ta_name = b.ta_name AND c.ski = b.ski AND c.valid_to IS NULL)
                     |] (Only version)
+            replaced <- case since of
+                Nothing      -> pure []
+                Just version -> query conn
+                    [sql|
+                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.metrics FROM ca_buckets b
+                        JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                        WHERE b.valid_to > ? AND b.valid_from <= ?
+                    |] (version, version)
+            let summaryOf pps nextChange metrics = 
+                    bucketSummary (deserialiseCompressed pps) 
+                        (EarliestValidityChange $ Instant nextChange) 
+                        (maybe mempty deserialiseCompressed metrics)
             let payloads :: Maybe BS.ByteString -> Maybe BS.ByteString -> Maybe BS.ByteString -> Payloads
                 payloads roas aspas bgps = (mempty :: Payloads)
                     & #roas     .~ maybe mempty deserialiseCompressed roas
                     & #aspas    .~ maybe mempty deserialiseCompressed aspas
                     & #bgpCerts .~ maybe mempty deserialiseCompressed bgps
             pure $ Just BucketChanges {
-                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps)
-                          | (ta, ski, hash, roas, aspas, bgps) <- changed ],
+                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps, summaryOf pps nextChange metrics)
+                          | (ta, ski, hash, roas, aspas, bgps, pps, nextChange, metrics) <- changed ],
+                replaced = [ (BucketKey (TaName ta) ski, summaryOf pps nextChange metrics)
+                           | (ta, ski, pps, nextChange, metrics) <- replaced ],
                 deleted = [ BucketKey (TaName ta) ski | (ta, ski) <- deleted ],
                 upTo    = upTo
             }

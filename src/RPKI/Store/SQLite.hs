@@ -649,7 +649,9 @@ schemaDDL =
             spls         BLOB,
             bgps         BLOB,
             gbrs         BLOB,
+            -- The issues, and the metrics apart: the main process reads them
             state        BLOB,
+            metrics      BLOB,
             pps          BLOB    NOT NULL,
             PRIMARY KEY (ta_name, ski, valid_from)
         )

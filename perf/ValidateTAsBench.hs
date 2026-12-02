@@ -104,7 +104,7 @@ import           RPKI.Domain             (EarliestValidityChange (..), KI (..), 
 import           RPKI.Reporting          (ValidationState)
 import           RPKI.Domain.Vrps        (estimateVrpCountRoas, toVrps, vrpsCount)
 import           RPKI.Domain             (PerTA (..), perTA)
-import           RPKI.BucketIndex        (emptyBucketIndex, loadBucketIndex)
+import           RPKI.BucketIndex        (emptyBucketIndex, loadBucketIndex, taSummary)
 import           RPKI.RTR.UniqueVrps     (toUniqueVrps)
 import           RPKI.Logging
 import           RPKI.Meta.UniqueId      (thisExecutableVersion)
@@ -118,7 +118,7 @@ import           RPKI.Time               (Instant (..), thisInstant, unNow, Time
 import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
 import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..), RevalidationScope (..), 
-                                                 TaBuckets (..), bucketsOf)
+                                                 TaBuckets (..), bucketsOf, bucketSummary)
 import           RPKI.Workflow           (RunBase (..), ValidationRequest (..), readRunBase, runValidation)
 
 
@@ -365,14 +365,6 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
 
     printf "          %d TAs validated, %d total VRPs\n" (Map.size results) totalVrps
 
-    -- R6: the publication points of the TAs are the ones of their buckets
-    let ppsOfBuckets = and
-            [ foldMap (^. #pps . #fetcheables) bs == r ^. #discoveredRepositories
-              && foldMap (^. #pps . #rsyncPublicationPoints) bs == r ^. #rsyncPublicationPoints
-              && Sum (sum $ map (^. #pps . #pendingCas) bs) == r ^. #pendingCas
-            | r <- Map.elems results, Just (AllBuckets bs) <- [r ^. #buckets] ]
-    printf "          publication points of the buckets are the TAs': %s\n" (show ppsOfBuckets)
-
     -- What the HTTP API reads of the version, and what RTR serves from the
     -- index of the main process, are the payloads of the TAs
     (stored, TimeMs elapsedReadBack) <- timedMS $ DB.roTxT database $ \tx -> (,,,,,)
@@ -383,7 +375,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
         validated = [ (ta, r ^. #payloads) | (ta, r) <- Map.toList results, Just (AllBuckets _) <- [r ^. #buckets] ]
         withoutEmpty = filter ((/= mempty) . snd)
         index = maybe emptyBucketIndex
-                    (\c -> loadBucketIndex (c ^. #upTo) [ (k, p) | (k, _, p) <- c ^. #changed ]) current
+                    (\c -> loadBucketIndex (c ^. #upTo) [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]) current
         sameVrps a b = vrpsCount a == vrpsCount b && toUniqueVrps a == toUniqueVrps b
         readBack = and
             [ withoutEmpty [ (ta, p ^. #roas) | (ta, p) <- validated ]
@@ -399,6 +391,14 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
             ]
     printf "          payloads read back from the buckets are the TAs': %s (in %dms)\n" (show readBack) elapsedReadBack
 
+    -- R6, §3.6: what the main process puts together of a TA's publication 
+    -- points, pending CAs, next change and metrics is what its buckets have
+    let summaryOf b = bucketSummary (b ^. #pps) (b ^. #nextChange) (b ^. #state . #topDownMetric)
+        summaries = and
+            [ foldMap summaryOf bs == taSummary index ta
+            | (ta, r) <- Map.toList results, Just (AllBuckets bs) <- [r ^. #buckets] ]
+    printf "          the summaries of the TAs read back are their buckets': %s\n" (show summaries)
+
     -- What an HTTP request of the VRPs of a version reads
     (vrpCount, TimeMs elapsedVrps) <- timedMS $ DB.roTxT database $ \tx -> do
         vrps <- DB.getVrps tx saveVersion
@@ -410,7 +410,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     when statsEnabled $ do
         let loadIndex = do 
                 Just c <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing
-                evaluate $ loadBucketIndex (c ^. #upTo) [ (k, p) | (k, _, p) <- c ^. #changed ]
+                evaluate $ loadBucketIndex (c ^. #upTo) [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
         performMajorGC
         before <- gcdetails_live_bytes . gc <$> getRTSStats
         idx <- loadIndex
@@ -528,9 +528,16 @@ dumpResults dir AppContext {..} worldVersion results = do
           , line [ta, "traces", show $ r ^. #topDownValidations . #traces] ]
         | (ta, r) <- tas
         , let metrics = r ^. #topDownValidations . #topDownMetric ]
+    -- What the main process puts together of the buckets of the TAs (§3.6), 
+    -- and what the worker found outside them
+    current <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing
+    let index = maybe emptyBucketIndex
+                    (\c -> loadBucketIndex (c ^. #upTo) [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]) current
     writeLines "repositories.txt"
-        [ line [ta, show (r ^. #discoveredRepositories), show (r ^. #earliestValidityChange)]
-        | (ta, r) <- tas ]
+        [ line [ta, show (r ^. #discoveredRepositories), show (r ^. #earliestValidityChange), 
+                show $ taSummary index taName]
+        | (taName, r) <- Map.toList results
+        , let ta = Text.unpack $ unTaName taName ]
     writeLines "snapshot-candidates.txt"
         [ line [ta, show url, show reasons]
         | (ta, r) <- tas

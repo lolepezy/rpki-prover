@@ -11,6 +11,7 @@ import           Data.Generics.Product.Typed
 
 import qualified Data.ByteString                   as BS
 import qualified Data.List                         as List
+import qualified Data.List.NonEmpty                as NonEmpty
 import           Data.Maybe                        (catMaybes, fromJust, isJust, isNothing)
 import qualified Data.Map.Strict                   as Map
 import qualified Data.Set                          as Set
@@ -1505,7 +1506,7 @@ shouldKeepBucketVersions io = do
         bucketsAt v = Map.map (\(T2 validFrom h) -> (validFrom, h)) <$> roTx db (\tx -> DB.getBucketHashesAt tx v)
         entry v bucket = (bucket 1 ^. #key, (v, bucket 1 ^. #contentHash))
         changesSince v = roTx db $ \tx -> fmap summary <$> DB.getBucketChangesSince tx v
-        summary ch = (Set.fromList [ (k, h) | (k, h, _) <- ch ^. #changed ], ch ^. #deleted, ch ^. #upTo)
+        summary ch = (Set.fromList [ (k, h) | (k, h, _, _) <- ch ^. #changed ], ch ^. #deleted, ch ^. #upTo)
 
     -- Only the buckets of the active TAs are read
     seedActiveTaNames db [ripe]
@@ -1546,8 +1547,8 @@ shouldCatchUpBucketIndex io = do
         v2 = asVersion 200
         v3 = asVersion 300
         changesSince since = roTx db (\tx -> DB.getBucketChangesSince tx since) >>=
-                                maybe (HU.assertFailure "No changes" >> pure (DB.BucketChanges [] [] Nothing)) pure
-        rows c = [ (k, p) | (k, _, p) <- c ^. #changed ]
+                                maybe (HU.assertFailure "No changes" >> pure (DB.BucketChanges [] [] [] Nothing)) pure
+        rows c = [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
         bucketOf ta n = payloadBucket ta n <$> QC.generate QC.arbitrary
     seedActiveTaNames db [ripe, apnic]
 
@@ -1562,11 +1563,14 @@ shouldCatchUpBucketIndex io = do
     void $ saveTestBuckets db v2 ripe [ripe1', ripe2]
     void $ saveTestBuckets db v3 ripe [ripe1', ripe3]
     sinceV1 <- changesSince (Just v1)
-    let (index3, changedTas) = applyBucketChanges (sinceV1 ^. #upTo) (rows sinceV1) (sinceV1 ^. #deleted) index1
+    let (index3, changedTas) = applyBucketChanges (sinceV1 ^. #upTo) (rows sinceV1) (sinceV1 ^. #deleted) (sinceV1 ^. #replaced) index1
 
     current <- changesSince Nothing
     HU.assertEqual "The same as loading the current buckets" 
         (loadBucketIndex (current ^. #upTo) (rows current)) index3
+    HU.assertBool "With publication points and metrics added up"
+        (any (\t -> not (Map.null $ t ^. #fetcheables) && not (null $ t ^. #metricsByRepository)) 
+             (index3 ^. #totals))
     HU.assertEqual "Only ripe changed" (Set.singleton ripe) changedTas
     HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
 
@@ -1598,7 +1602,7 @@ shouldReloadPrunedBucketIndex =
         (index5, changedTas) <- catchUpBucketIndex appContext
         Just current <- roTx db $ \tx -> DB.getBucketChangesSince tx Nothing
         HU.assertEqual "All the current buckets are read again"
-            (loadBucketIndex (current ^. #upTo) [ (k, p) | (k, _, p) <- current ^. #changed ]) index5
+            (loadBucketIndex (current ^. #upTo) [ (k, p, s) | (k, _, p, s) <- current ^. #changed ]) index5
         HU.assertEqual "Up to the last version" (Just $ version 5) (index5 ^. #version)
         HU.assertEqual "Ripe changed" (Set.singleton ripe) changedTas
 
@@ -1736,6 +1740,8 @@ saveTestPayloads db version payloads = do
 withoutEmpty :: (Eq a, Monoid a) => PerTA a -> PerTA a
 withoutEmpty (PerTA m) = PerTA $ MonoidalMap.filter (/= mempty) m
 
+-- | Its publication points, pending CAs, metrics and next change follow the
+-- payloads, so that the main process has something to add up (§3.6)
 payloadBucket :: TaName -> Int -> Payloads -> CaBucket
 payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash bucket
   where
@@ -1744,12 +1750,21 @@ payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash buc
         entry       = CaEntry (ObjectKey $ asKey $ fromIntegral n) Nothing 1 (newScopes "test") Nothing False False,
         manifest    = Nothing,
         payloads    = payloads,
-        state       = mempty,
-        pps         = BucketPPs mempty mempty 0,
-        nextChange  = mempty,
+        state       = mempty & #topDownMetric . #validationMetrics .~ MetricMap (MonoidalMap.singleton
+                            (Scope (PPFocus repository NonEmpty.:| [TAFocus $ unTaName taName]))
+                            (mempty & #validRoaNumber .~ Count (fromIntegral roaCount))),
+        pps         = BucketPPs (Fetcheables $ MonoidalMap.singleton repository $
+                                    if even roaCount then mempty else Set.singleton shared)
+                                (Set.singleton $ RsyncURL (RsyncHost (RsyncHostName $ Text.pack $ "host" <> show n) Nothing) [])
+                                (roaCount `mod` 2),
+        nextChange  = EarliestValidityChange $ Instant $ fromIntegral roaCount,
         objectCount = 1,
         contentHash = Hash mempty
     }
+    roaCount = MonoidalMap.size $ unRoas $ payloads ^. #roas
+    -- Two buckets can share a repository, a fallback of every other one
+    repository = RrdpU $ RrdpURL $ URI $ Text.pack $ "https://rrdp" <> show (n `mod` 2) <> ".example.net/n.xml"
+    shared     = RrdpU $ RrdpURL $ URI "https://shared.example.net/n.xml"
 
 saveTestBuckets :: DB -> WorldVersion -> TaName -> [CaBucket] -> IO DB.SavedBuckets
 saveTestBuckets db version taName buckets = do

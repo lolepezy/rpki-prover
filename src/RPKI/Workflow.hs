@@ -63,7 +63,7 @@ import qualified RPKI.Store.Database               as DB
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
-import           RPKI.Validation.TopDown.Bucket (RevalidationScope (..))
+import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..))
 import           RPKI.Validation.TopDown.Partial (changedKeys)
 
 import           RPKI.AppContext
@@ -389,7 +389,20 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                         _ -> 
                             pure r
 
-                Right (ValidationResult vs discovered) -> do
+                Right (ValidationResult vs outsideBuckets) -> do
+                    ((idx, changedTas), elapsed) <- timedMS $ catchUpBucketIndex appContext
+                    let indexVersion = idx ^. #version
+                    logDebug logger $ [i|Brought the bucket index up to version #{indexVersion}, |] <>
+                                      [i|changed TAs: #{Set.toList changedTas}, took #{elapsed}ms.|]
+
+                    -- §3.6: what the TAs found is in their buckets, the worker
+                    -- gives what isn't
+                    let discovered = Map.mapWithKey (\ta r -> withBuckets (taSummary idx ta) r) outsideBuckets
+                    for_ (Map.toList discovered) $ \(ta, r) -> do
+                        let pending = r ^. #pendingCas
+                        when (pending > 0) $
+                            logDebug logger [i|#{ta}: #{pending} CA(s) with nothing fetched and publication points not tried yet.|]
+
                     adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
                     -- What this validation found replaces what the previous ones did
                     atomically $ do
@@ -401,11 +414,6 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                             fmap (^. #rsyncPublicationPoints) discovered
                     atomically $ modifyTVar' (workflowShared ^. #pendingCas) $ Map.union $
                         fmap (^. #pendingCas) discovered
-
-                    ((idx, changedTas), elapsed) <- timedMS $ catchUpBucketIndex appContext
-                    let indexVersion = idx ^. #version
-                    logDebug logger $ [i|Brought the bucket index up to version #{indexVersion}, |] <>
-                                      [i|changed TAs: #{Set.toList changedTas}, took #{elapsed}ms.|]
 
                     (commonVS, !q) <- publish worldVersion idx limitsVS
 
@@ -847,7 +855,7 @@ loadStoredAppState appContext@AppContext {..} = do
 
                 case stored of 
                     Just (lastVersion, slurm, Just buckets, elapsed) -> do
-                        let idx' = loadBucketIndex (buckets ^. #upTo) [ (k, p) | (k, _, p) <- buckets ^. #changed ]
+                        let idx' = loadBucketIndex (buckets ^. #upTo) [ (k, p, s) | (k, _, p, s) <- buckets ^. #changed ]
                         let payloads = rtrPayloadsOf idx'
                         slurmedPayloads <- atomically $ completeVersion appState lastVersion payloads slurm
                         when (config ^. #withValidityApi) $                                
@@ -872,7 +880,7 @@ catchUpBucketIndex AppContext {..} =
         changes <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx (idx ^. #version)
         r <- case changes of 
             Just c -> 
-                pure $ applyBucketChanges (c ^. #upTo) (rtrRows c) (c ^. #deleted) idx
+                pure $ applyBucketChanges (c ^. #upTo) (rtrRows c) (c ^. #deleted) (c ^. #replaced) idx
             Nothing -> do
                 let indexVersion = idx ^. #version
                 logInfo logger [i|The bucket index of version #{indexVersion} is older than the oldest version kept, reading all buckets.|]
@@ -881,7 +889,16 @@ catchUpBucketIndex AppContext {..} =
                 pure (idx', Map.keysSet (idx ^. #buckets) <> Map.keysSet (idx' ^. #buckets))
         pure (fst r, r)
   where
-    rtrRows c = [ (k, p) | (k, _, p) <- c ^. #changed ]
+    rtrRows c = [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
+
+-- | What a TA found: what's in its buckets and what the worker found outside them
+withBuckets :: BucketSummary -> TaValidationResult -> TaValidationResult
+withBuckets summary r = TaValidationResult {
+        discoveredRepositories = r ^. #discoveredRepositories <> summary ^. #fetcheables,
+        rsyncPublicationPoints = r ^. #rsyncPublicationPoints <> summary ^. #rsyncPublicationPoints,
+        earliestValidityChange = r ^. #earliestValidityChange <> summary ^. #nextChange,
+        pendingCas             = r ^. #pendingCas + getSum (summary ^. #pendingCas)
+    }
 
 -- | What RTR serves, from the buckets of all the TAs
 rtrPayloadsOf :: BucketIndex -> RtrPayloads

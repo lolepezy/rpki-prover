@@ -125,6 +125,11 @@ The idea behind shortcuts is as follows:
 
 -}
 
+-- | What validating a TA gives. Its publication points, pending CAs and when
+-- it changes next are in its buckets, the main process puts them together 
+-- (§3.6). Here are only the ones of what wasn't put into a bucket: what the 
+-- TA certificate's validation found, everything if the TA's validation failed, 
+-- or what a run that timed out got to.
 data TopDownResult = TopDownResult {
         payloads               :: Payloads,
         roas                   :: Roas,
@@ -233,16 +238,15 @@ validateMultipleTAs appContext@AppContext {..} worldVersion bucketBases scopes t
         logError logger [i|Validation for TA #{taName} did not finish within #{maxDuration} and was interrupted.|]
         (_, validations) <- runValidatorIO (taScopes taName) $ 
                                 (appError $ ValidationE $ ValidationTimeout maxDuration :: Eff AppEffects ())
-        (discoveredRepositories, rsyncPublicationPoints, snapshotCandidates, pendingCas) <- atomically $ (,,,)
+        (discoveredRepositories, rsyncPublicationPoints, snapshotCandidates) <- atomically $ (,,)
             <$> readTVar (topDownContext ^. #fetcheables)
             <*> readTVar (topDownContext ^. #rsyncPublicationPoints)
             <*> readTVar (topDownContext ^. #snapshotCandidates)
-            <*> readTVar (topDownContext ^. #pendingCas)
+        -- Decision 2: the buckets stay, and they have the pending CAs
         pure $ fromValidations validations 
                 & #discoveredRepositories .~ discoveredRepositories
                 & #rsyncPublicationPoints .~ rsyncPublicationPoints
                 & #snapshotCandidates .~ snapshotCandidates
-                & #pendingCas .~ Sum pendingCas
 
     maxDuration = config ^. typed @SystemConfig . #validationWorkerLimits . #workerTimeout
 
@@ -288,30 +292,20 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
             -- payloads are only the ones of the former.
             let untouchedDetails = mapMaybe (.details) untouched
                 payloads = mergedPayloads $ map (.payloads) produced
-                pendingCas = Sum $ sum $ map (^. #pps . #pendingCas) produced 
-                                      <> map (^. #pps . #pendingCas) untouchedDetails
-
-            -- An object that's not valid yet is used once it becomes valid, 
-            -- that's as much of a change as an object that expires
-            let earliestValidityChange = earliestNotValidAfter 
-                                        <> becomingValid (taValidations ^. typed)
-                                        <> foldMap (.nextChange) produced
-                                        <> foldMap (.nextChange) untouched
-
-            logDebug logger [i|Earliest #{taName}, earliestValidityChange=#{earliestValidityChange}|]
-            when (getSum pendingCas > 0) $
-                logDebug logger [i|#{taName}: #{getSum pendingCas} CA(s) with nothing fetched and publication points not tried yet.|]
-
+            -- What isn't in a bucket, the main process adds the buckets (§3.6)
+            outside <- atomically $ builtPPs $ topDownContext ^. #bucket
             pure $ TopDownResult {
                     payloads               = payloads,
                     roas                   = payloads ^. #roas,
                     topDownValidations     = taValidations 
                                           <> foldMap (.state) produced 
                                           <> foldMap (.state) untouchedDetails,
-                    discoveredRepositories = foldMap (^. #pps . #fetcheables) produced 
-                                          <> foldMap (^. #pps . #fetcheables) untouchedDetails,
-                    rsyncPublicationPoints = foldMap (^. #pps . #rsyncPublicationPoints) produced
-                                          <> foldMap (^. #pps . #rsyncPublicationPoints) untouchedDetails,
+                    discoveredRepositories = outside ^. #fetcheables,
+                    rsyncPublicationPoints = outside ^. #rsyncPublicationPoints,
+                    -- An object that's not valid yet is used once it becomes 
+                    -- valid, that's as much of a change as an object that expires
+                    earliestValidityChange = earliestNotValidAfter <> becomingValid (taValidations ^. typed),
+                    pendingCas             = Sum $ outside ^. #pendingCas,
                     buckets                = Just $ maybe (AllBuckets produced) (SomeBuckets produced) gone,
                     ..
                 }
