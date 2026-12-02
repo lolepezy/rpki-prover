@@ -605,6 +605,11 @@ These are ordered by value. Each one is optional.
 1. **The claim rule (§3.3).** The existing owner wins, in full passes too. This is
    deterministic, but differs from master's "first one there" when two certificates in
    one TA share a SKI. Recommended.
+   - **Decided 2026-12-01: as recommended,** with `ca_claimants` and follow-up rounds.
+   - Found in Phase 3: a CA whose parent replaces its certificate with a new one of
+     the same key loses the key to the stored owner at first, and gets it in a
+     follow-up round. The buckets are master's, at the cost of validating the
+     parent once more.
 2. **A TA that times out or fails.** Today it gets empty payloads for that version
    (`fromValidations` in `validateTA` and `timedOut`).
    - With buckets, a timeout could instead keep the previous buckets. That means
@@ -620,6 +625,9 @@ These are ordered by value. Each one is optional.
    revokes a CA that is still listed is therefore `SameAsShortcut`. Today the 15 min
    full pass catches it. Before lengthening the full-pass interval (Phase 5.2), make
    such a manifest `Revalidate` for its AKI.
+   - **Decided 2026-12-01: the CRL digest in the bucket.** Done in Phase 3: buckets
+     and CRL shortcuts keep a digest of the revoked serials, the change log keeps it
+     for every new CRL, and a CRL with another one makes its CA dirty.
 4. **Branch order.** `simple-payload-cache` can be merged before or after Phase 1. If
    it is merged first, Phase 1 leaves `mft_leaf_payloads` alone and Phase 5.3 replaces
    it.
@@ -698,6 +706,10 @@ These are ordered by value. Each one is optional.
      as a clean full pass, without C1.
    - **Recommended: yes.** The worker side goes into Phase 3, where the bench gets
      `--dirty=log`. The fetcher side replaces the `newObjectAkis` part of Phase 4.
+   - **Decided 2026-12-01: as recommended.** Done in Phase 3, both sides: every
+     `insertPreparedObject` logs, so Phase 4's fetchers need no change for it. The
+     log row also has the digest, so that the comparison with the bucket needs no
+     other read. A TA with more than 50,000 changes is validated whole.
 7. **Issue paths under shortcut manifests. Decided 2026-12-01: stable paths.**
    - Found in Phase 1. `collectPayloads` validated the children of a manifest
      shortcut under `ObjectFocus` of the manifest's object key. Every CA's entry
@@ -919,6 +931,42 @@ How the Linux B0 was measured (2026-12-01):
   2–3 of 3 repetitions: all TAs 2.45 s wall / 12.7 s CPU, RIPE 1.09 s / 4.4 s, ARIN
   1.24 s / 4.4 s, APNIC 0.86 s / 3.2 s, AFRINIC 0.51 s / 1.1 s.
 
+B3, Phase 3, offline (2026-12-02, `3900ef92` and `f959fd6e`, database version 74):
+- **Setup:** the master cache of 1 Dec 14:11 relabelled to 74, shortcuts wiped, three
+  full runs to converge (`~/tmp/rpki/per-ca-validation/b3/base`), `--now` fixed,
+  `--reconsidered`, the bench's default `-N16` and `-M8g`. Medians of 3 rounds of
+  `validateMultipleTAs` (with `applyValidationSideEffects`), without process start
+  and without reading the buckets, which is given apart.
+
+  | Run | Buckets validated | Read the buckets | Wall | CPU | GC CPU | Allocated |
+  |---|---|---|---|---|---|---|
+  | whole, all TAs | 56,575 | 197 ms | 3.10 s | 24.3 s | 4.8 s | 13.4 GB |
+  | `random:1` | 1 | 367 ms | 0.66 s | 1.76 s | 1.07 s | 0.90 GB |
+  | `random:10` | 10 | 394 ms | 0.75 s | 1.95 s | 1.16 s | 0.93 GB |
+  | `random:100` | 101 | 362 ms | 0.69 s | 1.84 s | 1.06 s | 0.96 GB |
+  | `random:1000` | 1,001 | 384 ms | 0.74 s | 2.45 s | 1.30 s | 1.15 GB |
+  | `random:10000` | 10,087 | 406 ms | 1.51 s | 9.81 s | 2.20 s | 6.05 GB |
+  | the 10 CAs with most leaves | 10 | 286 ms | 1.07 s | 4.70 s | 2.11 s | 2.17 GB |
+
+- **Crossover,** one TA at a time: RIPE whole 8.1 s CPU, `random:1000` 1.8 s,
+  `random:3000` 4.4 s, `random:10000` 6.1 s; APNIC whole 5.4 s, 1.6, 3.4 and 5.6 s.
+  A partial run costs as much as a whole one at about two thirds of a TA's CAs
+  dirty, spread at random. Every run validated every dirty CA.
+- **Replay:** 30 s windows of the CAs with new certificates, ROAs, ASPAs, GBRs or
+  BGPsec certificates (`churn.py`'s grouping) over the cache's 230 h: 15.3 windows
+  an hour have changes, a median of 1 CA each, p90 2, at most 2,902. 122 windows
+  spread over the 230 h, one partial round each: median 0.71 s wall and 2.15 s CPU
+  (p90 2.48 s), plus 0.31 s to read the buckets. Nothing was written: the cache
+  holds the newest objects only.
+- **The fixed cost** of a partial run is all of it for up to ~1,000 CAs:
+  - reading the entries, states and publication points of all 56k buckets,
+    ~370 ms;
+  - decision 5's aggregation, the TA's validations and publication points from the
+    states of the buckets the run didn't touch: 0.65 s CPU, 0.22 s wall and 444 MB
+    of the 900 MB allocated, measured by leaving it out;
+  - `markAsValidated`, ~270 ms, as in a full run (B0's F);
+  - GC, ~60% of the CPU, over the ~230 MB of stored buckets.
+
 Proposed targets, for the maintainer to confirm:
 - **Phases 1 and 2:** validation CPU no more than 5% above B0, and unchanged rounds
   write no bucket rows.
@@ -1005,20 +1053,25 @@ After Phase 4, and again after any Phase 5 work:
 
 This section is for whoever picks the work up in a new session or on another machine.
 
-**State on 2026-12-01, end of day.**
-- Phases 0, 1 and 2 are done, uncommitted, on branch `per-ca-validation`. The reports
-  are in `PER-CA-REVALIDATION-CHANGES.md`.
+**State on 2026-12-02.**
+- Phases 0 to 3 are done and committed on branch `per-ca-validation`, in small
+  commits; the maintainer asked for that. The reports are in
+  `PER-CA-REVALIDATION-CHANGES.md`.
 - Decisions taken by the maintainer:
+  - 1: the existing owner wins, with claimants and follow-up rounds;
   - 2: keep the buckets on a timeout, delete them on a failure;
+  - 3: the CRL digest in the bucket;
   - 4: ignore the other branches, Phase 1 goes on master;
   - 5: aggregate in the worker, from the blobs;
+  - 6: the change log;
   - 7: stable issue paths.
 - F is to be reduced after Phase 1, not before. The cost of the content hash (Phase 1,
   about +16% worker CPU after Phase 2) was accepted for now, to be optimised later.
-- Phases 3 and 4 still need decisions 1, 3 and 6. Ask the maintainer to take them;
-  don't pick.
+  Phase 3 came first.
+- A partial run has a fixed cost of ~2 s CPU (B3, §7.5), most of it decision 5's
+  aggregation, reading the buckets and GC. Decide what to do about it before Phase 4.
 - A Phase 2 instance runs in `~/tmp/rpki/per-ca-validation/live` (HTTP 41771), next to
-  the master instance.
+  the master instance; it's at database version 71, the branch at 74.
 - Line numbers in this file are as of `a8ffe373`.
 
 **Related branches.** They were all local on the Mac when this was written, so they
@@ -1061,7 +1114,10 @@ exist elsewhere only if they have been pushed.
 **Tools.**
 - **`validate-tas-bench`** ([perf/ValidateTAsBench.hs](perf/ValidateTAsBench.hs)) runs
   validation rounds over an instance's cache. It has `--now`, `--dump`, `--full` and
-  the limits. Phase 1 adds saving buckets; Phase 3 adds `--dirty`.
+  the limits. Phase 1 adds saving buckets; Phase 3 adds `--dirty`, `--replay` and
+  `--die-before-save`.
+- **[perf/partial-diff.sh](perf/partial-diff.sh)** compares a partial run with a full
+  run of the same build over the same cache (Phase 3's criterion).
 - **[perf/topdown-diff.sh](perf/topdown-diff.sh)** runs two builds over the same cache
   copy and reports differences in payloads, issues, metrics, used objects and
   shortcuts. Its scenarios are live, cold, later, full, cold-strict, lost-mfts and

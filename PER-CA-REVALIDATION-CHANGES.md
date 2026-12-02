@@ -511,3 +511,209 @@ what Phase 2 saves live.
   after Phase 2.
 - **`rtrclient` prints ASNs above 2³¹ as negative numbers.** Unwrap them when comparing
   its export with the API.
+
+## Phase 3 — Partial validation in the worker
+
+Branch `per-ca-validation`, commits `81f41385..f959fd6e` on top of Phase 2. A TA can be
+validated as `SomeCas`: some of its CAs, resumed from their buckets, with what changed
+under them. Nothing in the workflow asks for it yet; the bench and the tests do.
+
+Decisions taken for this phase (2026-12-01): 1, the existing owner wins, in every run,
+with `ca_claimants` and follow-up rounds; 3, the bucket keeps a digest of its CRL's
+revoked serials; 6, a change log that the worker reads the dirty keys from, with new
+manifests compared with the bucket. Phase 3 came before the hash cost of Phase 1.
+
+### 1. Size
+
+`git diff --numstat faab27b5..4f667ae2` (the later fix and the replay add ~40 lines):
+
+| File | Added | Removed | Group |
+|---|---|---|---|
+| `src/RPKI/Validation/TopDown.hs` | 318 | 57 | production |
+| `src/RPKI/Store/Database.hs` | 157 | 30 | production |
+| `src/RPKI/Validation/TopDown/Context.hs` | 126 | 13 | production |
+| `src/RPKI/Validation/TopDown/Partial.hs` (new) | 83 | – | production |
+| `src/RPKI/Validation/TopDown/Bucket.hs` | 79 | 4 | production |
+| `src/RPKI/Workflow.hs` | 74 | 7 | production |
+| `src/RPKI/Store/Types.hs`, `SQLite.hs` | 42 | 4 | production |
+| `Util.hs`, `Types.hs`, `Shortcuts.hs`, `Messages.hs`, `Reporting.hs`, `Main.hs`, cabal | 23 | 8 | production |
+| `test/src/RPKI/Validation/TopDownSpec.hs` | 332 | 25 | tests |
+| `test/src/RPKI/Store/DatabaseSpec.hs`, `RevalidationSpec.hs` | 88 | 15 | tests |
+| `perf/partial-diff.sh` (new) | 266 | – | bench |
+| `perf/ValidateTAsBench.hs` | 94 | 20 | bench |
+
+Against the budget of §8.1:
+- **Production:** about 900 added and 125 removed, against ~600, plus ~350 that §8.1
+  gives Phase 4 for decision 6. The phase took on decision 6's worker side, its
+  fetch side (the log is written by `insertPreparedObject`), decision 3, and follow-up
+  rounds; without them the partial path itself is ~550.
+- **Tests:** ~420, against ~450.
+- **Bench and scripts:** ~360, against ~120. `partial-diff.sh` is a new script: one
+  build, a partial run against a full one, which `topdown-diff.sh` (two builds)
+  doesn't do.
+
+New things:
+- **Module `RPKI.Validation.TopDown.Partial`,** pure: `resolveDirty`,
+  `withoutDirtyAncestors`, `storedChildren`, `goneBuckets`, `rootBucket`,
+  `changedKeys`.
+- **`Bucket`:** `TaBuckets` (`AllBuckets`, `SomeBuckets`), `RevalidationScope`,
+  `StoredBucket`, `BucketDetails`, `Claimant`, `BucketManifest`; `CaEntry.viaShortcut`.
+- **`Context`:** `PartialRun`; `TopDownContext` gets `storedBuckets`, `partial`,
+  `parentSki` and `claimants`; `keepUnchangedChild`, `restartRun`, `newRound`.
+- **`TopDown`:** `validatePartially`, `validateRounds`, `RunKind`, `RunOutcome`;
+  `TopDownResult.claimants`.
+- **`Database`:** `getCurrentBuckets` (replaces `getCurrentBucketHashes`),
+  `issuersOfSki`, `getCaShortcutByKey`, `getChangeLogHead`, `getObjectChanges`;
+  `BucketBase` gets `seenSeq`, `buckets` and `claimants`; `BucketWrites` gets
+  `claimants` and `seenSeq`.
+- **`Store.Types`:** `ObjectChange`, `ChangeDigest`; `PreparedObject.change`.
+- **`Workflow`:** `ValidationRequest` (`ValidateWhole`, `ValidateChanged`,
+  `ValidateSome`), `RunBase`, `readRunBase`. `runValidation` takes requests.
+- **`Util.revokedSerialsDigest`.**
+- **Schema:** table `object_changes(seq AUTOINCREMENT, aki, kind, digest)`;
+  `ta_sync.seen_seq`; `ca_buckets.mft_digest` and `crl_digest`; `ca_claimants` is
+  written now. `MftShortcutMeta` and `MftShortcut` get `contentDigest`, `CrlShortcut`
+  `revokedDigest`. `currentDatabaseVersion` is 74.
+- **Log lines:** info `Validated N CA(s) of TA 'X', M gone, took T ms` for a partial
+  run.
+- **Bench:** `--dirty=FILE|random:K|due|log`, `--die-before-save`; `gone=` in the
+  bucket line; `dirty: …, read the buckets in X ms`.
+- **Script:** `perf/partial-diff.sh` with scenarios noop, lost-mfts, later, removed,
+  killed, log and log-killed; `DB_VERSION`, `WIPE_SHORTCUTS`, `BASE_ROUNDS`.
+
+### 2. Reading order
+
+1. [Bucket.hs:102](src/RPKI/Validation/TopDown/Bucket.hs#L102) `TaBuckets`,
+   `RevalidationScope`, `Claimant` and `StoredBucket`: what a run reads and gives.
+2. [Partial.hs:22](src/RPKI/Validation/TopDown/Partial.hs#L22): steps 2 and 6 of
+   §3.4 and decision 6's `changedKeys`, all pure.
+3. [Context.hs:93](src/RPKI/Validation/TopDown/Context.hs#L93) `PartialRun`, then
+   `markAsUsed`, `keepUnchangedChild` (step 4), `restartRun` and `newRound`.
+4. [TopDown.hs:429](src/RPKI/Validation/TopDown.hs#L429) `validatePartially`: steps
+   2, 3 and 5.
+5. [TopDown.hs:348](src/RPKI/Validation/TopDown.hs#L348) `validateRounds`: §3.3's
+   follow-up rounds, and how the rounds add up to a `RunOutcome`.
+6. [TopDown.hs:240](src/RPKI/Validation/TopDown.hs#L240) `validateTA`: R6 over the
+   validated and the untouched buckets.
+7. [TopDown.hs:752](src/RPKI/Validation/TopDown.hs#L752) `ownedByAnother` and the
+   claimant in `validateChildrenOf`; the skip in `getChildPayloads` at
+   [TopDown.hs:1804](src/RPKI/Validation/TopDown.hs#L1804).
+8. [Database.hs:461](src/RPKI/Store/Database.hs#L461) `logChange` in
+   `insertPreparedObject`, then `getCurrentBuckets`, `prepareBucketWrites` and
+   `saveBuckets` (claimants, `seen_seq`, pruning the log).
+9. [Workflow.hs:615](src/RPKI/Workflow.hs#L615) `ValidationRequest` and
+   `readRunBase`: one read transaction for the log head, the buckets and the changes.
+
+### 3. Existing functions that behave differently
+
+| Function | Before | After | Rule |
+|---|---|---|---|
+| `validateChildrenOf` | The first certificate with a SKI claims it | A key with a bucket stays with the certificate that claimed it; another one is a claimant | decision 1, §3.3 |
+| `validateTA` | One pass; publication points and pending CAs from the run's TVars | Rounds; they come from the buckets, validated and untouched | §3.3, R6 |
+| `validateChildObject.validCaChild` | A child CA's certificate counted in its own bucket | Counted in the parent's, as from a shortcut | object counts independent of the path |
+| `markAsUsed` | A bucket counts the objects the whole run visits first in it | In a partial run, the ones that round visits first in it | §3.4, step 5; §3.3 |
+| `insertPreparedObject` | Stores an object and its indexes | Also appends its AKI and digest to `object_changes` | decision 6 |
+| `makeMftShortcut` | — | Keeps the manifest's content digest and the CRL's revoked-serials digest | decisions 3, 6 |
+| `saveBuckets` | Writes buckets and the head | Also the TA's claimants and `seen_seq`; prunes the log | §3.3, decision 6 |
+| `runValidation` | Validated every TA whole | Takes a `ValidationRequest` per TA, reads them with `readRunBase` | §3.4, decision 6 |
+| `NextUpdateTimeIsInThePast`, `ThisUpdateTimeIsInTheFuture` | Carried the time of validation | Don't; the message no longer says "(current time is …)" | bucket content stable over time |
+
+Mechanical: `withCaBucket` takes whether the CA is from its shortcut, `prepareBucketWrites`
+takes claimants and `seen_seq` per TA, `validateMultipleTAs` the bases and scopes, and
+`Main` passes no requests.
+
+### 4. Invariants
+
+| Invariant | Enforced in | Pinned by |
+|---|---|---|
+| A partial run, then the current buckets, equals a full run over the same cache | the whole path | `partial-diff.sh`, 7 scenarios; TopDownSpec "Validates only the CA that changed, as a full run does", the removed and escalation tests compare buckets with a full run |
+| A child is kept only if it isn't dirty, has the same certificate and would be entered the same way | `keepUnchangedChild` | "Keeps a child only if it would be entered the way it was" |
+| A CA that doesn't claim its key starts the run again from its parent; the TA's, from the whole TA | `validatePartially` | "Starts from the parent of a CA that doesn't claim its key" |
+| What isn't validated or kept under a validated CA is gone, unless validated elsewhere | `goneBuckets` | "Works out where to start and what is gone"; "Finds a child CA removed from the manifest gone" |
+| A key stays with its owner; a claimant gets it when the owner is gone, in full and partial runs | `ownedByAnother`, `validateRounds` | "Leaves a key with the certificate that claimed it"; "Gives a claimant the key …" ×2 |
+| A bucket's object count doesn't depend on the path or on a restart | `markAsUsed`, `validCaChild`, the resume's pre-mark | the full-run comparisons above |
+| A run that doesn't commit leaves the log unseen | `seen_seq` written only in `saveBuckets` | `partial-diff.sh` log-killed |
+| Stored objects are logged once, with their AKI and digest | `insertPreparedObject` | "Logs what is stored, with the digests of manifests" |
+| The log is kept from what the active TA furthest behind has seen | `saveBuckets` | DatabaseSpec "Should keep the change log from what every active TA has seen" |
+| A re-issued manifest or CRL with the bucket's digest doesn't make the CA dirty | `changedKeys` | "Makes dirty what changes in the log" |
+| A partial run writes what it validated and deletes what it found gone, nothing else | `prepareBucketWrites`, `saveBuckets` | DatabaseSpec "Should write what a partial run validated and delete what it found gone" |
+
+### 5. Differences from master
+
+- **Intended:**
+  - The update-time errors lost "(current time is …)". Two full runs a second apart
+    rewrote 82 buckets because of it.
+  - Two certificates with one SKI in a TA: the one with the bucket wins, not the
+    first one there. A replaced certificate (same key, new object) gets its key in a
+    follow-up round, with the same buckets as master's single pass.
+- **`partial-diff.sh`,** over the master cache of 1 Dec 14:11 relabelled to version 74
+  with its shortcuts wiped and three full base rounds (`WIPE_SHORTCUTS=1
+  BASE_ROUNDS=3`): noop, lost-mfts, later, removed, killed, log and log-killed all
+  give no differences. The killed scenario's middle run, with nothing dirty, leaves
+  the buckets as before the change, as §3.7 says it would; a full run repairs them.
+- **`topdown-diff.sh`** wasn't run against Phase 2 or master for this phase: the
+  database version and the shortcut format changed, so the two builds can't share
+  a cache copy. The full runs of `partial-diff.sh` write nothing in a third round.
+
+### 6. Numbers
+
+B3 is in §7.5 of the plan. In short, with the bench's `-N16`:
+
+| Run | Buckets validated | Wall | CPU | Read the buckets |
+|---|---|---|---|---|
+| whole, all TAs | 56,575 | 3.10 s | 24.3 s | 197 ms |
+| 1 random CA | 1 | 0.66 s | 1.76 s | 367 ms |
+| 1,000 random CAs | 1,001 | 0.74 s | 2.45 s | 384 ms |
+| 10,000 random CAs | 10,087 | 1.51 s | 9.81 s | 406 ms |
+| replay, median of 122 30 s windows | 1 | 0.71 s | 2.15 s | 310 ms |
+
+- **The validation of a few CAs takes milliseconds;** the rest is fixed: reading all
+  bucket details (~370 ms), decision 5's aggregation of the untouched buckets' states
+  and publication points (0.65 s CPU, 444 MB allocated), `markAsValidated` (~270 ms,
+  as in master's F) and GC (~60% of the CPU).
+- **The crossover** with a whole run is at about two thirds of a TA's CAs dirty, at
+  random.
+- **What it means for Phase 4:** 15 windows an hour with changes, at ~2.5 s CPU each
+  plus a worker start, is ~40–50 s/h, against B0's 209 s/h of whole runs; the periodic
+  full pass comes on top. The fixed cost, not the CAs, decides the savings.
+- The bug of `3900ef92` (a CA on the way to a dirty one was kept) was found by B3:
+  10,000 dirty keys validated 2,965 buckets. The bench now counts the dirty CAs that
+  weren't validated; it's 0 in every run above.
+
+### 7. Where bugs would hide
+
+- **The skip (`keepUnchangedChild`).** A wrong "equal" keeps a stale subtree. It
+  compares the whole entry, so a change of scopes, resources, overclaiming, depth or
+  the way in makes the child validated. Tested by the full-run comparisons; not
+  tested: a CA certificate listed by two parents, where the stored parent differs
+  and the child is validated again from the second one.
+- **Restarts and rounds.** A restart forgets the claims and the per-run counts but
+  keeps objects marked as used and the publication points; a follow-up round gets
+  new claims and counts. A mistake shows as object counts or warnings that differ
+  from a full run. Tested by the escalation and claimant tests.
+- **The log's completeness.** Every store goes through `insertPreparedObject`, but
+  deletions aren't logged: a manifest that the cache cleanup deletes (lost-mfts)
+  doesn't make its CA dirty. Phase 5.1 (cleanup by liveness) is what stops that.
+  Unparsed objects aren't logged either; a new object on a manifest comes with a new
+  manifest, which is.
+- **Digests.** A new manifest with the bucket's digest is skipped while the bucket's
+  manifest is valid; its expiry makes the bucket due. If `manifestContentDigest`
+  missed something that matters for validation, a CA would stay stale until it's
+  due. It covers every entry but the CRL, whose revoked serials have their own digest.
+- **Aggregation.** A partial TA's validations and publication points come from the
+  stored states of untouched buckets, read in the transaction that read the head; C3
+  refuses the write if anything changed since. The aggregation is compared in
+  `partial-diff.sh` (issues, metrics, repositories).
+- **Not tested:** a CA under two TAs, a TA with more than 50,000 changes in the log,
+  and `--save` with `--die-before-save` (unsupported).
+
+### 8. Leftovers
+
+- **Phase 4** wires it in: `ValidationParams` carries the requests, the main process
+  asks for `ValidateChanged`, C1 at start-up, and `TaValidationResult` from the index.
+- **The fixed cost of a partial run** (§6) is what decides Phase 4's savings, and
+  needs a decision before Phase 4 (plan, §9).
+- **The hash cost** from Phase 1 is still there.
+- **`descendantsOf`** wasn't added: `goneBuckets` walks the stored parents in memory.
+- **Objects under kept CAs aren't marked as used,** so the cache cleanup needs the full
+  pass more often than its 24 h until Phase 5.1.
