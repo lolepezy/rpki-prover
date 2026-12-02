@@ -91,7 +91,8 @@ data TopDownContext = TopDownContext {
 
 -- | A partial run of a TA (§3.4)
 data PartialRun = PartialRun {
-        -- | The CAs to validate again, with what's changed under them
+        -- | The CAs to validate again, with what's changed under them, and 
+        -- the ones on the way to them from where the run starts
         dirty :: Set SKI,
         -- | The CAs that were skipped, their buckets stay as they are
         kept    :: TVar (Set SKI),

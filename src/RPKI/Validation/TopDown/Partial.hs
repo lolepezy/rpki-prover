@@ -57,6 +57,17 @@ withoutDirtyAncestors stored dirty = Set.filter (not . dirtyAncestor Set.empty .
             | p `Set.member` seen  -> False
             | otherwise            -> dirtyAncestor (Set.insert p seen) (parentOf p)
 
+-- | Step 4: the dirty keys and the ones on the way to them. A dirty key under
+-- another one is reached from that one, through CAs that can't be skipped.
+withAncestors :: Map SKI StoredBucket -> Set SKI -> Set SKI
+withAncestors stored dirty = go dirty (Set.toList dirty)
+  where
+    go acc = \case
+        []     -> acc
+        k : ks -> case (.parentSki) =<< Map.lookup k stored of
+            Just p | p `Set.notMember` acc -> go (Set.insert p acc) (p : ks)
+            _                              -> go acc ks
+
 -- | The keys under every stored bucket
 storedChildren :: Map SKI StoredBucket -> Map SKI (Set SKI)
 storedChildren stored = Map.fromListWith (<>)

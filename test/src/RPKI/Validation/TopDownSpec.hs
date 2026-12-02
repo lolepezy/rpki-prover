@@ -120,6 +120,7 @@ partialRunGroup =
         , HU.testCase "Makes dirty what changes in the log" shouldFindChangedKeys
         , HU.testCase "Validates nothing when nothing is dirty" shouldValidateNothingWithoutDirtyCas
         , HU.testCase "Validates only the CA that changed, as a full run does" shouldValidateOnlyTheChangedCa
+        , HU.testCase "Reaches a dirty CA under another one through the CAs between them" shouldReachDirtyCaUnderDirtyCa
         , HU.testCase "Finds a child CA removed from the manifest gone" shouldFindRemovedChildGone
         , HU.testCase "Keeps a child only if it would be entered the way it was" shouldKeepChildEnteredTheSameWay
         , HU.testCase "Starts from the parent of a CA that doesn't claim its key" shouldEscalateToParent
@@ -776,6 +777,8 @@ shouldPlanPartialRuns = do
         (resolveDirty stored (Map.singleton (ski 9) [ski 2, ski 8]) (keys [3, 9, 7]))
     HU.assertEqual "A key with a dirty ancestor is reached from it"
         (keys [2, 4]) (withoutDirtyAncestors stored $ keys [2, 3, 4])
+    HU.assertEqual "Through the keys between them"
+        (keys [1, 2, 3]) (withAncestors stored $ keys [3])
     HU.assertEqual "What isn't validated or kept under a validated CA is gone, and what's under it"
         (keys [2, 3]) (goneBuckets stored (keys [1]) (keys [4]))
     HU.assertEqual "Unless it's validated somewhere else"
@@ -866,6 +869,34 @@ shouldValidateOnlyTheChangedCa =
                     ((^. #entry) <$> ((^. #details) =<< Map.lookup childSki stored)) (Just $ b ^. #entry)
                 HU.assertEqual "As a full run gives it" f b
             other -> HU.assertFailure $ "Expected one bucket, got " <> show (bimap length length other)
+
+
+-- | §3.4, step 2: a dirty CA under another dirty CA is reached from that one,
+-- so the CAs between them can't be kept. Here the root and a grandchild are
+-- dirty, and the child between them didn't change.
+shouldReachDirtyCaUnderDirtyCa :: HU.Assertion
+shouldReachDirtyCaUnderDirtyCa =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        let grandSki = SKI $ mkKI "44444444444444444444"
+        grandKey    <- placeholderObject appContext "grandchild" (Just grandSki)
+        grandRoa    <- placeholderObject appContext "grandchild ROA" Nothing
+        newGrandRoa <- placeholderObject appContext "new grandchild ROA" Nothing
+        let grandShortcut roa = (toAKI grandSki, treeShortcut (objectKey 207) (objectKey 208) [roaEntry roa])
+        writeShortcuts appContext
+            [ (toAKI childSki, treeShortcut childMftKey childCrlKey
+                    [ roaEntry childRoa,
+                      (grandKey, caEntry $ validCaShortcut grandKey grandSki testRsyncUrl) ])
+            , grandShortcut grandRoa ]
+        stored <- fullRunOfTree appContext tree
+        HU.assertEqual "Three buckets" (Set.fromList [rootSki, childSki, grandSki]) (Map.keysSet stored)
+
+        writeShortcuts appContext [grandShortcut newGrandRoa]
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored (Set.fromList [rootSki, grandSki])
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        full <- fullRun appContext tree fixtureTime
+        let byKey = Map.fromList . map (\b -> (b ^. #key . #ski, b))
+        HU.assertEqual "All three are validated, as a full run validates them" (byKey full) (byKey buckets)
 
 
 shouldFindRemovedChildGone :: HU.Assertion

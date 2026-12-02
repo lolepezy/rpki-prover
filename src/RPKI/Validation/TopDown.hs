@@ -458,7 +458,7 @@ validatePartially
     attempt rootSki dirty = do
         kept    <- liftIO $ newTVarIO mempty
         visited <- liftIO $ newTVarIO mempty
-        let run = taContext & #partial ?~ PartialRun dirty kept visited
+        let run = taContext & #partial ?~ PartialRun (withAncestors stored dirty) kept visited
         let roots = withoutDirtyAncestors stored dirty
         results <- fromTryM
                 (\e -> InternalE $ InternalError [i|Top-down validation failed with an exception: #{fmtEx e}|])

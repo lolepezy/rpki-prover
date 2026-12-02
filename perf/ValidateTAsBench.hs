@@ -293,15 +293,29 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     let worldVersion = instantToVersion now
 
     requests <- validationRequests appContext now dirty tals
-    RunBase {..} <- readRunBase appContext now (map getTaName tals) requests
-    printf "          dirty: %d CA(s) in %d TA(s) partially\n" 
+    (RunBase {..}, TimeMs readMs) <- timedMS $ do
+        b <- readRunBase appContext now (map getTaName tals) requests
+        -- What a partial run reads of the buckets, decoded as it decodes them
+        void $ evaluate $ sum [ Map.size $ base ^. #buckets | base <- Map.elems $ b ^. #bases ]
+        pure b
+    printf "          dirty: %d CA(s) in %d TA(s) partially, read the buckets in %dms\n"
         (sum [ Set.size keys | SomeCas keys <- Map.elems scopes ]) 
-        (length [ () | SomeCas _ <- Map.elems scopes ])
+        (length [ () | SomeCas _ <- Map.elems scopes ]) readMs
     results <- timedRound i $ validateMultipleTAs appContext worldVersion bases scopes tals
 
     when dieBeforeSave $ do 
         putStrLn "          stopped before saving the buckets"
         exitSuccess
+
+    -- Every dirty CA with a bucket is validated again, or is gone
+    let missed = sum 
+            [ Set.size $ (keys `Set.intersection` Map.keysSet stored) 
+                            `Set.difference` (Set.fromList (map (^. #key . #ski) validated) <> gone)
+            | (ta, SomeCas keys) <- Map.toList scopes
+            , let stored = maybe mempty (^. #buckets) $ Map.lookup ta bases
+            , Just (SomeBuckets validated gone) <- [Map.lookup ta results >>= (^. #buckets)] ]
+    when (any (\case SomeCas _ -> True; _ -> False) scopes) $
+        printf "          dirty CAs that weren't validated: %d\n" missed
 
     -- Saved as a version after the last one that saved them, so that rounds 
     -- of the same moment can be saved too
