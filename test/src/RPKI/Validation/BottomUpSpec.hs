@@ -42,7 +42,7 @@ import           RPKI.Validation.ObjectValidation (extractCert)
 
 
 {-
-    The RSC is a real one, but its CA is not in the cache. The certificates
+    The object is a real ASPA, but its CA is not in the cache. The certificates
     above it are made up, with the SKIs, AKIs and signatures that build the
     paths of each test, which is all that the search for a path looks at.
     There are no manifests, so no path is valid and the search has to end
@@ -64,7 +64,7 @@ shouldValidateThePath =
     withFixture $ \fx -> do
         ta <- newKey "ta"
         taCert <- storeTaCert fx ta Nothing
-        storeCerts fx [issue fx ta (keyLike fx.rscAki) (Just $ toAKI ta.keyId) 1]
+        storeCerts fx [issue fx ta (keyLike fx.objectAki) (Just $ toAKI ta.keyId) 1]
 
         -- It used to take the TA certificate found by SKI for a path of zero
         -- certificates, and accept the object without any validation
@@ -80,8 +80,8 @@ shouldStopAtSelfIssuedCert =
     withFixture $ \fx -> do
         ta <- newKey "ta"
         void $ storeTaCert fx ta Nothing
-        let subject = keyLike fx.rscAki
-        storeCerts fx [issue fx subject subject (Just fx.rscAki) 1]
+        let subject = keyLike fx.objectAki
+        storeCerts fx [issue fx subject subject (Just fx.objectAki) 1]
 
         bottomUp fx >>= \case
             (Left (ValidationE (CircularReference _)), _) -> pure ()
@@ -94,7 +94,7 @@ shouldStopAtTaCertWithAki =
         -- RFC 6487 allows a self-signed certificate to have an AKI, the same as its SKI
         ta <- newKey "ta"
         void $ storeTaCert fx ta (Just $ toAKI ta.keyId)
-        storeCerts fx [issue fx ta (keyLike fx.rscAki) (Just $ toAKI ta.keyId) 1]
+        storeCerts fx [issue fx ta (keyLike fx.objectAki) (Just $ toAKI ta.keyId) 1]
 
         bottomUp fx >>= \case
             (Left (ValidationE (NoMFT _)), _) -> pure ()
@@ -133,21 +133,21 @@ shouldLimitCertificateCount =
 
 data Fixture = Fixture {
         appContext :: AppContext,
-        rsc        :: ParsedRpkiObject,
-        rscAki     :: AKI,
+        object     :: ParsedRpkiObject,
+        objectAki  :: AKI,
         template   :: WellStructuredCaCert
     }
 
 withFixture :: (Fixture -> IO a) -> IO a
 withFixture f =
     withTestContext $ \appContext -> do
-        rsc <- readFixture "checklist.sig"
+        object <- readFixture "AS204325.asa"
         template <- readFixture "ripe-ncc-ta.cer" >>= \case
             CerRO c -> pure $ extractCert c
             _       -> HU.assertFailure "Expected a certificate"
-        case getAKI rsc of
-            Nothing     -> HU.assertFailure "The RSC must have an AKI"
-            Just rscAki -> f Fixture {..}
+        case getAKI object of
+            Nothing     -> HU.assertFailure "The object must have an AKI"
+            Just objectAki -> f Fixture {..}
   where
     readFixture name = do
         blob <- BS.readFile $ "test/data/" <> name
@@ -162,7 +162,7 @@ bottomUp fx = do
     now <- thisInstant
     z <- timeout (60 * 1_000_000) $
             runValidatorIO (newScopes "bottom-up") $
-                snd <$> validateBottomUp fx.appContext fx.rsc now
+                snd <$> validateBottomUp fx.appContext fx.object now
     case z of
         Nothing -> HU.assertFailure "Bottom-up validation didn't finish in time"
         Just r  -> pure r
@@ -193,11 +193,11 @@ keyLike (AKI ki) = TestKey {
     }
 
 -- The n-th certificates of every level of the path, from the one
--- with the SKI that is the AKI of the RSC, up to the TA
+-- with the SKI that is the AKI of the object, up to the TA
 chain :: Fixture -> TestKey -> [TestKey] -> Int -> [WellStructuredCaCert]
 chain fx ta keys n =
     zipWith3 (\subject issuer k -> issue fx issuer subject (Just $ toAKI issuer.keyId) k)
-        (keyLike fx.rscAki : keys)
+        (keyLike fx.objectAki : keys)
         (keys <> [ta])
         [n * 1000 ..]
 
