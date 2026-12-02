@@ -11,6 +11,8 @@ import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 
 import           RPKI.Domain
+import           RPKI.Store.Types                 (ChangeDigest (..), ObjectChange (..))
+import           RPKI.Time                        (Instant)
 import           RPKI.Validation.TopDown.Bucket
 
 
@@ -23,6 +25,23 @@ resolveDirty stored issuers dirty = Set.fromList
           k <- if d `Map.member` stored
                     then [d]
                     else filter (`Map.member` stored) $ Map.findWithDefault [] d issuers ]
+
+-- | Decision 6: the keys that the changes in the log make dirty, and the 
+-- buckets that are due. A new manifest or CRL with the digest of the one in 
+-- the bucket changes nothing for the CA, its manifest still lists the same 
+-- objects and its CRL revokes the same ones. When those expire is when the 
+-- bucket is due.
+changedKeys :: Instant -> Map SKI StoredBucket -> [ObjectChange] -> Set SKI
+changedKeys now stored changes = 
+    Set.fromList [ ski | ObjectChange (AKI ki) digest <- changes, 
+                         let ski = SKI ki, 
+                         changes_ digest $ (.manifest) =<< Map.lookup ski stored ]
+    <> Map.keysSet (Map.filter ((<= EarliestValidityChange now) . (.nextChange)) stored)
+  where
+    changes_ digest manifest = case (digest, manifest) of
+        (ManifestDigest d, Just m) -> d /= m.mftDigest
+        (CrlDigest d, Just m)      -> d /= m.crlDigest
+        _                          -> True
 
 -- | Step 2: the keys to resume. A key with a dirty ancestor is reached from
 -- that ancestor.

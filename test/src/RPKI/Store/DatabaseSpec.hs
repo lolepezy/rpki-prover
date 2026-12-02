@@ -254,6 +254,7 @@ bucketStoreGroup :: TestTree
 bucketStoreGroup = testGroup "Bucket storage test"
     [ dbTestCase "Should keep the buckets of every version and write only what changed" shouldKeepBucketVersions
     , dbTestCase "Should write what a partial run validated and delete what it found gone" shouldWritePartialBuckets
+    , dbTestCase "Should keep the change log from what every active TA has seen" shouldPruneChangeLog
     , dbTestCase "Should refuse the buckets of a TA written by another run since" shouldRefuseStaleBucketWrites
     , dbTestCase "Should refuse buckets of a version that isn't newer" shouldRefuseOlderBucketVersion
     , HU.testCase "Should make versions newer than the latest one" shouldMakeNewerVersions
@@ -1615,13 +1616,13 @@ shouldRefuseStaleBucketWrites io = do
             SQLite.query_ conn "SELECT ta_name, version FROM ta_sync ORDER BY ta_name" :: IO [(Text.Text, WorldVersion)]
 
     staleBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
-    saved1 <- rwTx db $ \tx -> DB.saveBuckets tx v1 $ DB.prepareBucketWrites staleBases $
+    saved1 <- rwTx db $ \tx -> DB.saveBuckets tx v1 $ DB.prepareBucketWrites staleBases mempty $
                 Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 1], mempty)), (apnic, (AllBuckets [testBucket apnic 1 1], mempty))]
     HU.assertEqual "Both are written" (DB.SavedBuckets 2 0 []) saved1
 
     -- The base of ripe is stale, apnic's is fresh
     freshBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [apnic] mempty
-    saved2 <- rwTx db $ \tx -> DB.saveBuckets tx v2 $ DB.prepareBucketWrites (freshBases <> staleBases) $
+    saved2 <- rwTx db $ \tx -> DB.saveBuckets tx v2 $ DB.prepareBucketWrites (freshBases <> staleBases) mempty $
                 Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 2], mempty)), (apnic, (AllBuckets [testBucket apnic 1 2], mempty))]
     HU.assertEqual "Ripe is refused, apnic is written" (DB.SavedBuckets 1 1 [ripe]) saved2
     heads >>= HU.assertEqual "Only apnic moves on" [("apnic", v2), ("ripe", v1)]
@@ -1639,7 +1640,7 @@ shouldWritePartialBuckets io = do
 
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
     -- 1 isn't validated, 2 is and changes, 3 is gone and 4 was never there
-    saved <- rwTx db $ \tx -> DB.saveBuckets tx (asVersion 200) $ DB.prepareBucketWrites bases $
+    saved <- rwTx db $ \tx -> DB.saveBuckets tx (asVersion 200) $ DB.prepareBucketWrites bases mempty $
                 Map.singleton ripe (SomeBuckets [testBucket ripe 2 2] (Set.fromList [skiOf 3, skiOf 4]), 
                                     Set.singleton claimant)
     HU.assertEqual "Two written, two closed" (DB.SavedBuckets 1 2 []) saved
@@ -1660,6 +1661,41 @@ shouldWritePartialBuckets io = do
     HU.assertEqual "Other TAs don't get the details" 
         [Nothing, Nothing] 
         (map (^. #details) $ Map.elems $ maybe mempty (^. #buckets) $ Map.lookup ripe withoutDetails)
+
+
+-- | Decision 6: a run says how far the log is in the buckets of its TAs, and
+-- the log is needed from what the active TA furthest behind has seen
+shouldPruneChangeLog :: IO DB -> HU.Assertion
+shouldPruneChangeLog io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        logged = roTx db $ \(Tx conn) ->
+            map fromOnly <$> (SQLite.query_ conn "SELECT seq FROM object_changes ORDER BY seq" :: IO [Only Int64])
+        save version seen = do 
+            bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
+            rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases seen $
+                Map.fromList [ (ta, (AllBuckets [testBucket ta 1 1], mempty)) | ta <- [ripe, apnic] ]
+    rwTx db $ \(Tx conn) -> do
+        forM_ [ripe, apnic] $ \ta -> 
+            SQLite.execute conn "INSERT INTO trust_anchors (ta_name, data) VALUES (?, x'00')" (Only $ unTaName ta)
+        forM_ [1 :: Int .. 3] $ \_ ->
+            SQLite.execute_ conn "INSERT INTO object_changes (aki, kind) VALUES (x'01', 0)"
+    head3 <- roTx db DB.getChangeLogHead
+    HU.assertEqual "The head of the log" 3 head3
+
+    void $ save (asVersion 100) $ Map.fromList [(ripe, 3), (apnic, 1)]
+    logged >>= HU.assertEqual "What apnic hasn't seen is kept" [2, 3]
+    seen <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
+    HU.assertEqual "How far each TA is" 
+        (Map.fromList [(ripe, 3), (apnic, 1)]) (Map.map (^. #seenSeq) seen)
+
+    -- A TA the run doesn't say anything about stays where it was
+    void $ save (asVersion 200) $ Map.fromList [(ripe, 3)]
+    logged >>= HU.assertEqual "Still" [2, 3]
+    void $ save (asVersion 300) $ Map.fromList [(apnic, 3)]
+    logged >>= HU.assertEqual "Both have seen all of it" []
+    roTx db DB.getChangeLogHead >>= HU.assertEqual "The head stays" 3
 
 
 shouldRefuseOlderBucketVersion :: IO DB -> HU.Assertion
@@ -1694,7 +1730,7 @@ saveTestPayloads :: DB -> WorldVersion -> PerTA Payloads -> IO ()
 saveTestPayloads db version payloads = do
     let taNames = map fst $ perTA payloads
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx taNames mempty
-    void $ rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $
+    void $ rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases mempty $
         Map.fromList [ (taName, (AllBuckets [payloadBucket taName 1 p], mempty)) | (taName, p) <- perTA payloads ]
 
 withoutEmpty :: (Eq a, Monoid a) => PerTA a -> PerTA a
@@ -1718,7 +1754,7 @@ payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash buc
 saveTestBuckets :: DB -> WorldVersion -> TaName -> [CaBucket] -> IO DB.SavedBuckets
 saveTestBuckets db version taName buckets = do
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [taName] mempty
-    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases $ Map.singleton taName (AllBuckets buckets, mempty)
+    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases mempty $ Map.singleton taName (AllBuckets buckets, mempty)
 
 
 newVersions :: Int -> IO [WorldVersion]

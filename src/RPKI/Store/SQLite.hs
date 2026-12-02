@@ -672,8 +672,22 @@ schemaDDL =
       -- The last version that wrote the buckets of a TA (C3)
     , [sql|
         CREATE TABLE IF NOT EXISTS ta_sync (
-            ta_name TEXT    NOT NULL PRIMARY KEY,
-            version INTEGER NOT NULL
+            ta_name  TEXT    NOT NULL PRIMARY KEY,
+            version  INTEGER NOT NULL,
+            -- The changes up to here are in the TA's buckets
+            seen_seq INTEGER NOT NULL DEFAULT 0
+        )
+      |]
+      -- What fetches stored, in the order they committed: AUTOINCREMENT values 
+      -- are given under the write lock and never reused
+    , [sql|
+        CREATE TABLE IF NOT EXISTS object_changes (
+            seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+            aki    BLOB    NOT NULL,
+            -- 0 any object, 1 a manifest, 2 a CRL
+            kind   INTEGER NOT NULL,
+            -- Of the objects of a manifest, or of the serials a CRL revokes
+            digest BLOB
         )
       |]
     , "CREATE TABLE IF NOT EXISTS slurm       (key INTEGER PRIMARY KEY, value BLOB NOT NULL)"
@@ -722,7 +736,7 @@ dropDDL = map (\t -> "DROP TABLE IF EXISTS " <> t)
     , "repositories"
     , "validations", "metrics", "roas", "spls", "aspas", "gbrs", "bgps"
     , "validation_outcomes", "slurm"
-    , "ca_buckets", "ca_claimants", "ta_sync"
+    , "ca_buckets", "ca_claimants", "ta_sync", "object_changes"
     , "jobs", "metadata", "validated_by_version"
     , "erik_index_partitions", "erik_partitions", "erik_indexes"
     ]

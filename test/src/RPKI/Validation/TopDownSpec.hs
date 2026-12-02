@@ -3,7 +3,7 @@ module RPKI.Validation.TopDownSpec where
 import           Effectful
 import           Control.Concurrent.STM
 import           Control.Lens
-import           Control.Monad                    (void)
+import           Control.Monad                    (forM_, void)
 
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Short            as BSS
@@ -38,14 +38,15 @@ import           RPKI.Repository                  (FetchStatus (..), Fetcheables
                                                    newRepository, rsyncPP, updateMeta')
 import qualified RPKI.Resources.IntervalContainers as IS
 import           RPKI.Resources.Types
-import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), serialiseField, toStorable)
+import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), serialiseField, toStorable, 
+                                                   toStorableObject)
 import qualified RPKI.Store.SQLite                as SQLite
 import           RPKI.Store.Database              (DB)
 import qualified RPKI.Store.Database              as DB
 import           RPKI.Store.Types
 import           RPKI.TestCommons
 import           RPKI.Time
-import           RPKI.Util                        (hashed, parseRpkiURL)
+import           RPKI.Util                        (hashed, manifestContentDigest, parseRpkiURL)
 import           RPKI.Validation.ObjectValidation (prevalidateObject, validateBgpSecAsns)
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown
@@ -115,6 +116,8 @@ partialRunGroup :: TestTree
 partialRunGroup =
     testGroup "Partial runs"
         [ HU.testCase "Works out where to start and what is gone" shouldPlanPartialRuns
+        , HU.testCase "Logs what is stored, with the digests of manifests" shouldLogStoredObjects
+        , HU.testCase "Makes dirty what changes in the log" shouldFindChangedKeys
         , HU.testCase "Validates nothing when nothing is dirty" shouldValidateNothingWithoutDirtyCas
         , HU.testCase "Validates only the CA that changed, as a full run does" shouldValidateOnlyTheChangedCa
         , HU.testCase "Finds a child CA removed from the manifest gone" shouldFindRemovedChildGone
@@ -782,6 +785,56 @@ shouldPlanPartialRuns = do
     HU.assertEqual "The bucket of the TA certificate" (Just $ ski 1) (fst <$> rootBucket stored)
 
 
+-- | Decision 6: storing an object logs its AKI, a manifest its digest too.
+-- An object that is already there isn't logged again.
+shouldLogStoredObjects :: HU.Assertion
+shouldLogStoredObjects =
+    withTestContext $ \appContext -> do
+        db <- readTVarIO $ appContext ^. #database
+        let prevalidated path = do
+                (Right (_, _, parsed), _) <- runValidatorIO (newScopes "fixture") $ readFixtureObject path
+                (Right ro, _) <- runValidatorIO (newScopes "prevalidate") $ prevalidateObject parsed
+                pure ro
+        mft  <- prevalidated fixturePath
+        cert <- prevalidated fixtureCaPath
+        before <- DB.roTx db DB.getChangeLogHead
+        DB.rwTx db $ \tx -> 
+            forM_ [mft, cert, mft] $ \ro -> 
+                DB.insertPreparedObject tx (DB.prepareObject $ toStorableObject $ Compressed $ WellStructuredRO ro) 
+                    (instantToVersion fixtureTime)
+        after   <- DB.roTx db DB.getChangeLogHead
+        changes <- DB.roTx db $ \tx -> DB.getObjectChanges tx before after
+        case (mft, map snd changes) of
+            (MftRO m, [ObjectChange mftAki (ManifestDigest digest), ObjectChange certAki AnyChange]) -> do
+                HU.assertEqual "The AKI of the manifest" (getAKI mft) (Just mftAki)
+                HU.assertEqual "Its digest" (manifestContentDigest $ m ^. #content) digest
+                HU.assertEqual "The AKI of the certificate" (getAKI cert) (Just certAki)
+            other -> HU.assertFailure $ "Expected a manifest and a certificate, got " <> show (snd other)
+
+
+-- | Decision 6: a CA is dirty if something under it changed, unless it's a 
+-- manifest or a CRL with the digest its bucket has. A bucket that's due is.
+shouldFindChangedKeys :: HU.Assertion
+shouldFindChangedKeys = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        aki n = AKI $ mkKI $ BS.replicate 20 n
+        keys  = Set.fromList . map ski
+        now   = Instant 1000
+        manifest = BucketManifest (objectKey 1) (objectKey 2) (testHash "mft") (testHash "crl")
+        bucket nextChange = StoredBucket (objectKey 3) Nothing (Hash mempty) 
+                                (EarliestValidityChange $ Instant nextChange) (Just manifest) Nothing
+        stored = Map.fromList [ (ski 1, bucket 2000), (ski 2, bucket 2000), (ski 3, bucket 500) ]
+    HU.assertEqual "Re-issued manifests and CRLs change nothing"
+        (keys [3]) 
+        (changedKeys now stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "mft"),
+                                  ObjectChange (aki 1) (CrlDigest $ testHash "crl") ])
+    HU.assertEqual "Other ones do, and so does anything else"
+        (keys [1, 2, 3, 4]) 
+        (changedKeys now stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "new"),
+                                  ObjectChange (aki 2) (CrlDigest $ testHash "new"),
+                                  ObjectChange (aki 4) AnyChange ])
+
+
 shouldValidateNothingWithoutDirtyCas :: HU.Assertion
 shouldValidateNothingWithoutDirtyCas =
     withIncrementalContext $ \appContext -> do
@@ -949,7 +1002,7 @@ fullRunOfTree appContext tree = do
     bases <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] mempty
     let version = nextWorldVersion ((^. #headVersion) =<< Map.lookup ta bases) fixtureTime
     void $ DB.rwTx db $ \tx -> DB.saveBuckets tx version $ 
-                DB.prepareBucketWrites bases $ Map.singleton ta (AllBuckets buckets, mempty)
+                DB.prepareBucketWrites bases mempty $ Map.singleton ta (AllBuckets buckets, mempty)
     current <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] (Set.singleton ta)
     pure $ maybe mempty (^. #buckets) $ Map.lookup ta current
 

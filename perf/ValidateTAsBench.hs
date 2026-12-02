@@ -45,7 +45,9 @@
 -- (PER-CA-REVALIDATION.md, §3.4): every TA as `SomeCas`, starting from the 
 -- CAs with the SKIs in FILE (one hex SKI per line, or a TA name and a hex SKI),
 -- from K current buckets picked by their SKIs, or from the buckets due to 
--- change by now. A TA without buckets is validated whole.
+-- change by now. `--dirty=log` starts from what the change log has since the 
+-- buckets of a TA were saved, and the buckets that are due, as a validation
+-- worker does (decision 6). A TA without buckets is validated whole.
 --
 -- `--die-before-save` stops after validation, before the buckets are saved,
 -- as a validation worker that is killed there.
@@ -113,7 +115,7 @@ import           RPKI.Util               (convert, parseRsyncURL)
 import           RPKI.Validation.TopDown (TopDownResult (..), validateMultipleTAs)
 import           RPKI.Validation.TopDown.Bucket (CaBucket (..), BucketKey (..), RevalidationScope (..), 
                                                  TaBuckets (..), bucketsOf)
-import           RPKI.Workflow           (runValidation)
+import           RPKI.Workflow           (RunBase (..), ValidationRequest (..), readRunBase, runValidation)
 
 
 -- | Placeholder bench root; replace with the root directory of a real,
@@ -244,22 +246,23 @@ ensureTals logger talDir =
 
 
 -- | Which CAs a partial run starts from
-data DirtySpec = DirtyFromFile FilePath | DirtyRandom Int | DirtyDue
+data DirtySpec = DirtyFromFile FilePath | DirtyRandom Int | DirtyDue | DirtyLog
 
 parseDirty :: String -> DirtySpec
 parseDirty s
     | Just k <- List.stripPrefix "random:" s = DirtyRandom $ read k
     | s == "due"                             = DirtyDue
+    | s == "log"                             = DirtyLog
     | otherwise                              = DirtyFromFile s
 
--- | How to validate each TA, and the buckets of the TAs as the run reads them
-revalidationScopes :: AppContext -> Instant -> Maybe DirtySpec -> [TAL] 
-                   -> IO (Map TaName RevalidationScope, Map TaName DB.BucketBase)
-revalidationScopes AppContext {..} now dirty tals = do
+-- | How each TA is asked to be validated
+validationRequests :: AppContext -> Instant -> Maybe DirtySpec -> [TAL] -> IO (Map TaName ValidationRequest)
+validationRequests AppContext {..} now dirty tals = do
     let taNames = map getTaName tals
-    scopes <- case dirty of
-        Nothing   -> pure mempty
-        Just spec -> do
+    case dirty of
+        Nothing       -> pure mempty
+        Just DirtyLog -> pure $ Map.fromList [ (ta, ValidateChanged) | ta <- taNames ]
+        Just spec     -> do
             current <- DB.roTxT database $ \tx -> DB.getCurrentBuckets tx taNames mempty
             let allKeys = [ (ta, ski) | (ta, b) <- Map.toList current, ski <- Map.keys $ b ^. #buckets ]
             keys <- case spec of
@@ -274,14 +277,10 @@ revalidationScopes AppContext {..} now dirty tals = do
                          | (tas, hex) <- mapMaybe (fileLine . words) ls
                          , Right bytes <- [B16.decode $ C8.pack hex]
                          , ta <- maybe taNames pure tas ]
-            let scopes = Map.unionWith (<>) 
-                    (Map.fromListWith (<>) [ (ta, SomeCas $ Set.singleton ski) | (ta, ski) <- keys ])
-                    (Map.fromList [ (ta, SomeCas mempty) | ta <- taNames ])
-            printf "          dirty: %d CA(s) in %d TA(s)\n" (length keys) (Set.size $ Set.fromList $ map fst keys)
-            pure scopes
-    bases <- DB.roTxT database $ \tx -> 
-                DB.getCurrentBuckets tx taNames (Map.keysSet $ Map.filter (/= WholeTa) scopes)
-    pure (scopes, bases)
+                DirtyLog -> pure []
+            pure $ Map.fromListWith (\(ValidateSome a) (ValidateSome b) -> ValidateSome (a <> b)) $
+                [ (ta, ValidateSome $ Set.singleton ski) | (ta, ski) <- keys ] <> 
+                [ (ta, ValidateSome mempty) | ta <- taNames ]
   where
     fileLine = \case
         [hex]     -> Just (Nothing, hex)
@@ -293,7 +292,11 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     now <- maybe (unNow <$> thisInstant) pure fixedNow
     let worldVersion = instantToVersion now
 
-    (scopes, bases) <- revalidationScopes appContext now dirty tals
+    requests <- validationRequests appContext now dirty tals
+    RunBase {..} <- readRunBase appContext now (map getTaName tals) requests
+    printf "          dirty: %d CA(s) in %d TA(s) partially\n" 
+        (sum [ Set.size keys | SomeCas keys <- Map.elems scopes ]) 
+        (length [ () | SomeCas _ <- Map.elems scopes ])
     results <- timedRound i $ validateMultipleTAs appContext worldVersion bases scopes tals
 
     when dieBeforeSave $ do 
@@ -304,7 +307,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     -- of the same moment can be saved too
     let saveVersion = nextWorldVersion (maximum $ Nothing : map (^. #headVersion) (Map.elems bases)) now
     wall0 <- getMonotonicTimeNSec
-    let writes = DB.prepareBucketWrites bases $ 
+    let writes = DB.prepareBucketWrites bases seen $ 
                     Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
     saved <- DB.rwTxT database $ \tx -> DB.saveBuckets tx saveVersion writes
     wall1 <- getMonotonicTimeNSec
@@ -414,9 +417,9 @@ saveIteration :: Int -> AppContext -> Maybe Instant -> Maybe DirtySpec -> [TAL] 
 saveIteration i appContext@AppContext {..} fixedNow dirty tals = do
     now    <- maybe (unNow <$> thisInstant) pure fixedNow
     latest <- DB.roTxT database DB.getLatestVersion
-    (scopes, _) <- revalidationScopes appContext now dirty tals
+    requests <- validationRequests appContext now dirty tals
     (vs, _) <- timedRound i $ 
-                runValidation appContext (nextWorldVersion latest now) tals scopes
+                runValidation appContext (nextWorldVersion latest now) tals requests
     let _ = vs :: ValidationState
     pure ()
 

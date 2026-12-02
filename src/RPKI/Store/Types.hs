@@ -93,9 +93,30 @@ data PreparedObject = PreparedObject {
         payload    :: BS.ByteString,
         -- | Raw bytes, only for an object that did not make it to well-structured.
         original   :: Maybe BS.ByteString,
-        indexEntry :: Maybe ObjectIndexEntry
+        indexEntry :: Maybe ObjectIndexEntry,
+        -- | What it changes for validation, for the change log
+        change     :: Maybe ObjectChange
     }
     deriving stock (Show, Eq, Generic)
+    deriving anyclass (TheBinary, NFData)
+
+-- | A stored object in the change log (decision 6 in PER-CA-REVALIDATION.md):
+-- the CA it's under, and for a manifest or a CRL what a new one has to differ 
+-- in to change anything for that CA
+data ObjectChange = ObjectChange {
+        aki    :: AKI,
+        digest :: ChangeDigest
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary, NFData)
+
+data ChangeDigest 
+    = AnyChange
+    -- | `manifestContentDigest`
+    | ManifestDigest Hash
+    -- | `revokedSerialsDigest`
+    | CrlDigest Hash
+    deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary, NFData)
 
 -- | A manifest that a fetch stored.

@@ -44,7 +44,7 @@ module RPKI.Store.Database (
     saveValidationVersion, deleteValidationVersion,
     BucketBase(..), BucketWrites(..), SavedBuckets(..),
     getCurrentBuckets, prepareBucketWrites, saveBuckets,
-    issuersOfSki, getCaShortcutByKey,
+    issuersOfSki, getCaShortcutByKey, getChangeLogHead, getObjectChanges,
     BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
@@ -123,7 +123,7 @@ import           RPKI.Store.Types
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown.Bucket
 
-import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest)
+import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest, revokedSerialsDigest)
 import           RPKI.AppMonad
 import           RPKI.AppState
 import           RPKI.AppTypes
@@ -167,7 +167,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 73
+currentDatabaseVersion = 74
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -405,6 +405,13 @@ prepareObject StorableObject { object = Compressed lifecycle, storable = Storabl
                         in (\aki_ -> ManifestIndex aki_ mftNumber thisTime nextTime
                                         (manifestContentDigest content)) <$> getAKI mft
                     _                            -> Nothing
+    change = case lifecycle of
+        WellStructuredRO ro -> (`ObjectChange` digestOf ro) <$> getAKI ro
+        OriginalRO {}       -> Nothing
+    digestOf = \case
+        MftRO mft -> ManifestDigest $ manifestContentDigest $ mft ^. #content
+        CrlRO crl -> CrlDigest $ revokedSerialsDigest $ crl ^. #signCrl . #revokedSerials
+        _         -> AnyChange
 
 
 -- | 'prepareObject' for an object that was just parsed, evaluated in full, so that 
@@ -432,6 +439,7 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
                      WHERE object_key = ?|]
                 (typ, payload, wv, objectKey)
             saveIndexes objectKey
+            logChange
             pure objectKey
 
         ((objectKey, _) : _, _) -> pure objectKey
@@ -443,9 +451,19 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
                 (hash, typ, payload, original, wv)
 
             saveIndexes objectKey
+            logChange
             pure objectKey
   where
     typ = show objectType
+
+    -- Decision 6: in the transaction of the fetch, so that a validation that
+    -- read the log before the fetch committed sees it next time
+    logChange = forM_ change $ \ObjectChange {..} -> do
+        let (kind, digestBlob) = case digest of
+                AnyChange        -> (0 :: Int, Nothing)
+                ManifestDigest d -> (1, Just d)
+                CrlDigest d      -> (2, Just d)
+        execute conn "INSERT INTO object_changes (aki, kind, digest) VALUES (?, ?, ?)" (aki, kind, digestBlob)
 
     saveIndexes objectKey =
         case indexEntry of
@@ -1120,6 +1138,8 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
 data BucketBase = BucketBase {
         -- | The last version that wrote the buckets of the TA, its head (C3)
         headVersion :: Maybe WorldVersion,
+        -- | The changes in the log up to here are in the buckets (decision 6)
+        seenSeq     :: Int64,
         buckets     :: Map.Map SKI StoredBucket,
         -- | The certificates waiting for keys that others have (§3.3)
         claimants   :: Set.Set Claimant
@@ -1135,7 +1155,9 @@ data BucketWrites = BucketWrites {
         -- or the ones a partial run found gone
         deleted :: [SKI],
         -- | All the claimants of the TA after the run
-        claimants :: Set.Set Claimant
+        claimants :: Set.Set Claimant,
+        -- | The changes in the log up to here are in the buckets after the run
+        seenSeq   :: Int64
     }
     deriving stock (Show, Eq, Generic)
 
@@ -1159,7 +1181,7 @@ instance Monoid SavedBuckets where
 getCurrentBuckets :: MonadIO m => Tx mode -> [TaName] -> Set.Set TaName -> m (Map.Map TaName BucketBase)
 getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
     fmap Map.fromList $ forM taNames $ \taName@(TaName ta) -> do
-        heads <- query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only ta)
+        heads <- query conn "SELECT version, seen_seq FROM ta_sync WHERE ta_name = ?" (Only ta)
         buckets <- if taName `Set.member` withDetails
             then do
                 rows <- query conn
@@ -1188,7 +1210,7 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
                             :. (mftKey, crlKey, mftDigest, crlDigest)) <- rows ]
         claimants <- query conn 
             "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
-        pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList buckets) 
+        pure (taName, BucketBase (fst <$> listToMaybe heads) (maybe 0 snd $ listToMaybe heads) (Map.fromList buckets) 
                         (Set.fromList [ Claimant ski certKey parentSki | (ski, certKey, parentSki) <- claimants ]))
   where
     nextChangeOf :: Int64 -> EarliestValidityChange
@@ -1212,12 +1234,36 @@ getCaShortcutByKey (Tx conn) key = liftIO $ do
         Just (CaChild caShortcut _) -> Just caShortcut
         _                           -> Nothing
 
+-- | The last change in the log, 0 if there's none yet
+getChangeLogHead :: MonadIO m => Tx mode -> m Int64
+getChangeLogHead (Tx conn) = liftIO $
+    maybe 0 fromOnly . listToMaybe <$> 
+        query_ conn "SELECT seq FROM sqlite_sequence WHERE name = 'object_changes'"
+
+-- | The changes after one and up to another
+getObjectChanges :: MonadIO m => Tx mode -> Int64 -> Int64 -> m [(Int64, ObjectChange)]
+getObjectChanges (Tx conn) after upTo = liftIO $ do
+    rows <- query conn 
+        "SELECT seq, aki, kind, digest FROM object_changes WHERE seq > ? AND seq <= ? ORDER BY seq" 
+        (after, upTo)
+    pure [ (seq_, ObjectChange aki $ changeDigest kind digest) | (seq_, aki, kind, digest) <- rows ]
+  where
+    changeDigest :: Int -> Maybe Hash -> ChangeDigest
+    changeDigest kind = \case
+        Just d | kind == 1 -> ManifestDigest d
+               | kind == 2 -> CrlDigest d
+        _                  -> AnyChange
+
 -- | Done before the write transaction. An unchanged bucket isn't written (§3.5).
 prepareBucketWrites :: Map.Map TaName BucketBase 
+                    -- | How far the change log is in the buckets after the run, 
+                    -- for the TAs that aren't here it's where it was
+                    -> Map.Map TaName Int64
                     -> Map.Map TaName (TaBuckets, Set.Set Claimant) 
                     -> Map.Map TaName BucketWrites
-prepareBucketWrites bases = Map.mapWithKey $ \taName (taBuckets, newClaimants) -> let
-        BucketBase {..} = Map.findWithDefault (BucketBase Nothing mempty mempty) taName bases
+prepareBucketWrites bases seen = Map.mapWithKey $ \taName (taBuckets, newClaimants) -> let
+        BucketBase {..} = Map.findWithDefault (BucketBase Nothing 0 mempty mempty) taName bases
+        newSeen = Map.findWithDefault seenSeq taName seen
         changedOf = filter $ \b -> 
             fmap (.contentHash) (Map.lookup (b ^. #key . #ski) buckets) /= Just (b ^. #contentHash)
     in case taBuckets of 
@@ -1225,11 +1271,11 @@ prepareBucketWrites bases = Map.mapWithKey $ \taName (taBuckets, newClaimants) -
                 producedKeys = Set.fromList [ b ^. #key . #ski | b <- produced ]
             in BucketWrites headVersion (changedOf produced) 
                     (filter (`Set.notMember` producedKeys) $ Map.keys buckets)
-                    newClaimants
+                    newClaimants newSeen
         SomeBuckets validated gone -> 
             BucketWrites headVersion (changedOf validated) 
                 (filter (`Map.member` buckets) $ Set.toList gone)
-                newClaimants
+                newClaimants newSeen
 
 -- | Write the buckets of a version, in the transaction that saves the version.
 --
@@ -1237,8 +1283,8 @@ prepareBucketWrites bases = Map.mapWithKey $ \taName (taBuckets, newClaimants) -
 -- the run started. If another run wrote them since, or the version isn't newer 
 -- than the one that did, the TA is left out.
 saveBuckets :: MonadIO m => Tx 'RW -> WorldVersion -> Map.Map TaName BucketWrites -> m SavedBuckets
-saveBuckets (Tx conn) version writes = liftIO $
-    fmap mconcat $ forM (Map.toList writes) $ \(taName@(TaName ta), BucketWrites {..}) -> do
+saveBuckets (Tx conn) version writes = liftIO $ do
+  saved <- fmap mconcat $ forM (Map.toList writes) $ \(taName@(TaName ta), BucketWrites {..}) -> do
         headVersion <- fmap fromOnly . listToMaybe <$>
                         query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only ta)
         if headVersion /= base || maybe False (>= version) headVersion
@@ -1254,8 +1300,17 @@ saveBuckets (Tx conn) version writes = liftIO $
                     execute conn 
                         "INSERT OR REPLACE INTO ca_claimants (ta_name, ski, cert_key, parent_ski) VALUES (?, ?, ?, ?)" 
                         (ta, ski, certKey, parentSki)
-                execute conn "INSERT OR REPLACE INTO ta_sync (ta_name, version) VALUES (?, ?)" (ta, version)
+                execute conn "INSERT OR REPLACE INTO ta_sync (ta_name, version, seen_seq) VALUES (?, ?, ?)" 
+                    (ta, version, seenSeq)
                 pure $ SavedBuckets (length changed) (sum replaced + sum gone) []
+  -- The log is needed from what the active TA that is the furthest behind has seen
+  execute_ conn 
+    [sql|
+        DELETE FROM object_changes WHERE seq <= (
+            SELECT MIN(s.seen_seq) FROM ta_sync s
+            JOIN trust_anchors t ON t.ta_name = s.ta_name AND t.active = 1)
+    |]
+  pure saved
   where
     closeRow ta ski = do
         execute conn

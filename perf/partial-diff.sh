@@ -27,9 +27,18 @@
 #   killed       lost-mfts, with the partial run stopped before it saves the
 #                buckets; then a partial run with nothing dirty, which keeps
 #                what the cache had before (the hazard of §3.7), and a full run
+#   log          lost-mfts, with the change log telling which CAs changed, as
+#                a fetch does (decision 6), and the partial run reading it
+#   log-killed   log, with the first partial run stopped before it saves the
+#                buckets, and another one after it: the log isn't seen until
+#                a run commits, so it finds the same CAs
 #
 # DB_VERSION, if set, is the database version the copies are given, for a
-# cache of an older version whose schema the build only adds to.
+# cache of an older version whose schema the build only adds to. With
+# WIPE_SHORTCUTS set the manifest shortcuts are deleted too, for a cache whose
+# shortcuts the build reads differently: the first run then validates every
+# manifest in full. BASE_ROUNDS (2 by default) is how many full runs the
+# scenario starts with.
 #
 # All runs are with --allow-overclaiming (--reconsidered), as in topdown-diff.sh.
 
@@ -47,7 +56,7 @@ shift 3
 if [ $# -gt 0 ]; then
     SCENARIOS=("$@")
 else
-    SCENARIOS=(noop lost-mfts later removed killed)
+    SCENARIOS=(noop lost-mfts later removed killed log log-killed)
 fi
 
 mkdir -p "$WORK_DIR"
@@ -160,29 +169,42 @@ for scenario in "${SCENARIOS[@]}"; do
     if [ -n "${DB_VERSION:-}" ]; then
         sql "$base/cache/rpki.sqlite" "UPDATE metadata SET value = '$DB_VERSION' WHERE key = 'database-version'"
     fi
+    if [ -n "${WIPE_SHORTCUTS:-}" ]; then
+        for table in mft_shortcut_payload_children mft_shortcut_ca_children shortcuts mft_shortcut_meta; do
+            sql "$base/cache/rpki.sqlite" "DELETE FROM $table"
+        done
+    fi
 
     # The buckets before the change. A first run changes some buckets that the
     # next one then gives differently, e.g. a CA under a manifest that's new
     # to the shortcuts is validated from its certificate, and from its
     # shortcut after that. The second one is what's compared against.
-    run "$base" first "$NOW"
-    run "$base" second "$((NOW + 1))"
+    rounds=${BASE_ROUNDS:-2}
+    for round in $(seq 1 "$rounds"); do
+        run "$base" "base-$round" "$((NOW + round - 1))"
+    done
     dump "$base" "$out/first"
 
-    later=$((NOW + 2))
+    later=$((NOW + rounds))
     dirty=()
     case "$scenario" in
         noop)
             dirty=(--dirty=random:1000) ;;
-        lost-mfts|killed)
+        lost-mfts|killed|log|log-killed)
             sql "$base/cache/rpki.sqlite" "SELECT aki FROM mft_shortcut_meta ORDER BY aki LIMIT 50" > "$out/dirty.txt"
             sql "$base/cache/rpki.sqlite" "
                 DELETE FROM objects WHERE object_key IN (
                     SELECT object_key FROM manifest_meta WHERE aki IN (
                         SELECT aki FROM mft_shortcut_meta ORDER BY aki LIMIT 50))"
-            dirty=(--dirty="$out/dirty.txt") ;;
+            dirty=(--dirty="$out/dirty.txt")
+            case "$scenario" in log*)
+                sql "$base/cache/rpki.sqlite" "
+                    INSERT INTO object_changes (aki, kind)
+                    SELECT aki, 0 FROM mft_shortcut_meta ORDER BY aki LIMIT 50"
+                dirty=(--dirty=log) ;;
+            esac ;;
         later)
-            later=$((NOW + 12 * 3600 + 2))
+            later=$((NOW + 12 * 3600 + rounds))
             dirty=(--dirty=due) ;;
         removed)
             # CA children with buckets of their own, spread over parents
@@ -212,7 +234,11 @@ for scenario in "${SCENARIOS[@]}"; do
     dump "$full" "$out/full"
     rm -rf "$full"
 
-    if [ "$scenario" = killed ]; then
+    if [ "$scenario" = log-killed ]; then
+        run "$partial" killed "$later" "${dirty[@]}" --die-before-save
+        run "$partial" partial "$later" "${dirty[@]}" --dump="$out/partial"
+        printf "  %-14s %s\n" "log left" "$(sql "$partial/cache/rpki.sqlite" "SELECT COUNT(*) FROM object_changes")"
+    elif [ "$scenario" = killed ]; then
         run "$partial" killed "$later" "${dirty[@]}" --die-before-save
         run "$partial" stale "$later" --dirty=random:0 --dump="$out/stale"
         dump "$partial" "$out/stale"

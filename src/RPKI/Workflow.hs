@@ -4,6 +4,9 @@
 module RPKI.Workflow (
     runValidatorWorkflow,
     runValidation,
+    ValidationRequest(..),
+    RunBase(..),
+    readRunBase,
     runCacheCleanup,
     rollBackLongTransactions,
     catchUpBucketIndex
@@ -32,6 +35,8 @@ import           Data.Hourglass
 import           Data.Time.Clock                 (NominalDiffTime, diffUTCTime, getCurrentTime)
 
 import           Data.String.Interpolate.IsString
+import           Data.Int                         (Int64)
+import           GHC.Generics                     (Generic)
 import           System.Exit
 import           System.Directory
 import           System.FilePath                  ((</>))
@@ -59,6 +64,7 @@ import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
 import           RPKI.Validation.TopDown.Bucket (RevalidationScope (..))
+import           RPKI.Validation.TopDown.Partial (changedKeys)
 
 import           RPKI.AppContext
 import           RPKI.Metrics.Prometheus
@@ -605,27 +611,83 @@ reReadSlurm AppContext {..} =
                 Right slurm ->
                     pure (vs, Just slurm)
 
+-- | How a run is asked to validate a TA
+data ValidationRequest 
+    = ValidateWhole
+    -- | The CAs that changed since its buckets were saved, from the change 
+    -- log, and the ones that are due (decision 6)
+    | ValidateChanged
+    -- | These CAs
+    | ValidateSome (Set.Set SKI)
+    deriving stock (Show, Eq, Ord, Generic)
+
+-- | What a run starts from
+data RunBase = RunBase {
+        -- | The buckets of the TAs as they are before the run, it writes 
+        -- what it changes in them (C3)
+        bases  :: Map TaName DB.BucketBase,
+        scopes :: Map TaName RevalidationScope,
+        -- | How far the change log is in the buckets of the TAs after the run.
+        -- A run asked for some CAs leaves it where it was.
+        seen   :: Map TaName Int64
+    }
+    deriving stock (Generic)
+
+-- | Read in one transaction, so that the changes up to the head of the log 
+-- are the ones in the cache the run validates, and in its buckets after it.
+-- A TA without buckets, or with too many changes to go through, is 
+-- validated whole.
+readRunBase :: AppContext -> Instant -> [TaName] -> Map TaName ValidationRequest -> IO RunBase
+readRunBase AppContext {..} now taNames requests = 
+    DB.roTxT database $ \tx -> do
+        logHead <- DB.getChangeLogHead tx
+        bases   <- DB.getCurrentBuckets tx taNames $ 
+                        Set.fromList [ ta | ta <- taNames, requestOf ta /= ValidateWhole ]
+        let fromLog = Map.filterWithKey (\ta b -> 
+                            requestOf ta == ValidateChanged
+                            && isJust (b ^. #headVersion)
+                            && logHead - b ^. #seenSeq <= maxLoggedChanges) bases
+        changes <- if Map.null fromLog 
+                    then pure []
+                    else DB.getObjectChanges tx (minimum $ map (^. #seenSeq) $ Map.elems fromLog) logHead
+        let scopeOf ta = case requestOf ta of
+                ValidateWhole     -> WholeTa
+                ValidateSome keys -> SomeCas keys
+                ValidateChanged   -> case Map.lookup ta fromLog of
+                    Nothing -> WholeTa
+                    Just b  -> SomeCas $ changedKeys now (b ^. #buckets) 
+                                            [ c | (s, c) <- changes, s > b ^. #seenSeq ]
+        pure RunBase {
+                bases  = bases,
+                scopes = Map.fromList [ (ta, scopeOf ta) | ta <- taNames ],
+                seen   = Map.fromList [ (ta, logHead) | ta <- taNames, 
+                                        case requestOf ta of 
+                                            ValidateSome _ -> False
+                                            _              -> True ]
+            }
+  where
+    requestOf ta = Map.findWithDefault ValidateWhole ta requests
+    -- Like `manifestUpdatesCap`, past it the TA is validated whole
+    maxLoggedChanges = 50_000
+
 -- To be called by the validation worker process
 runValidation :: AppContext
             -> WorldVersion
             -> [TAL]
             -- | How to validate the TAs, the ones that aren't here are validated whole
-            -> Map TaName RevalidationScope
+            -> Map TaName ValidationRequest
             -> IO (ValidationState, Map TaName TaValidationResult)
-runValidation appContext@AppContext {..} worldVersion talsToValidate scopes = do
+runValidation appContext@AppContext {..} worldVersion talsToValidate requests = do
 
-    -- C3: the buckets of the TAs as they are before the run, it writes what 
-    -- it changes in them. The TAs validated partially need more of them.
-    let partialTas = Map.keysSet $ Map.filter (/= WholeTa) scopes
-    bucketBases <- DB.roTxT database $ \tx -> 
-                    DB.getCurrentBuckets tx (map getTaName talsToValidate) partialTas
+    RunBase { bases = bucketBases, .. } <- 
+        readRunBase appContext (versionToInstant worldVersion) (map getTaName talsToValidate) requests
 
     results <- validateMultipleTAs appContext worldVersion bucketBases scopes talsToValidate
 
     -- Hashing every bucket is done before the write transaction. A TA that 
     -- didn't finish has only some of its buckets, the stored ones stay.
     (bucketWrites, hashElapsed) <- timedMS $ do 
-        let writes = DB.prepareBucketWrites bucketBases $ 
+        let writes = DB.prepareBucketWrites bucketBases seen $ 
                         Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
         void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
         pure writes
