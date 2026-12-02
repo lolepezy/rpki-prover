@@ -20,6 +20,8 @@ import           GHC.Generics
 
 import           Data.Foldable
 import           Data.IORef
+import           Data.Map.Strict                  (Map)
+import qualified Data.Map.Strict                  as Map
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Generics.Product.Typed      (typed)
@@ -63,6 +65,10 @@ data TopDownContext = TopDownContext {
         bucket                  :: BucketBuilder,
         -- | The buckets of the TA, as its CAs finish
         buckets                 :: IORef [CaBucket],
+        -- | The current buckets of the TA, as the run read them at its start
+        storedBuckets           :: Map SKI StoredBucket,
+        -- | Only for a partial run (§3.4)
+        partial                 :: Maybe PartialRun,
         overclaimingHappened    :: Bool,
         fetcheables             :: TVar Fetcheables,
         -- | The rsync publication points of the CAs as they are in the 
@@ -76,6 +82,18 @@ data TopDownContext = TopDownContext {
         -- | CAs that nothing has been fetched for, with publication points
         -- that haven't been tried yet, i.e. there may be data coming for them
         pendingCas              :: TVar Int
+    }
+    deriving stock (Generic)
+
+-- | A partial run of a TA (§3.4)
+data PartialRun = PartialRun {
+        -- | The CAs to validate again, with what's changed under them
+        dirty :: Set SKI,
+        -- | The CAs that were skipped, their buckets stay as they are
+        kept    :: TVar (Set SKI),
+        -- | The objects this run was the first to visit. If the run starts
+        -- again, they are visited, and counted in buckets, again.
+        visited :: TVar (Set ObjectKey)
     }
     deriving stock (Generic)
 
@@ -136,6 +154,8 @@ newTopDownContext taName allTas =
             let verifiedResources = Nothing
                 currentPathDepth = 0
                 overclaimingHappened = False       
+                storedBuckets = mempty
+                partial = Nothing
             interruptedByLimit      <- newTVar CanProceed                 
             treeSize                <- newTVar 0
             fetcheables             <- newTVar mempty                 
@@ -211,13 +231,14 @@ verifyLimit hitTheLimit limit =
 -- to GC this object from the cache -- if it's not visited for too long, it is 
 -- removed.
 markAsUsed :: ValidatorIO es => TopDownContext -> ObjectKey -> Eff es ()
-markAsUsed TopDownContext { allTas = AllTasTopDownContext {..}, treeSize = taTreeSize, bucket } k = 
+markAsUsed TopDownContext { allTas = AllTasTopDownContext {..}, treeSize = taTreeSize, bucket, partial } k = 
     liftIO $ atomically $ do
         visited <- readTVar visitedKeys
         unless (Set.member k visited) $ do
             writeTVar visitedKeys $! Set.insert k visited
             modifyTVar' taTreeSize (+ 1)
             modifyTVar' (bucket ^. #objectCount) (+ 1)
+            for_ partial $ \p -> modifyTVar' (p ^. #visited) (Set.insert k)
 
 -- | Also gives the key of the object, if it is in the cache
 markAsUsedByHash :: ValidatorIO es => 
@@ -311,6 +332,64 @@ withCaBucket topDownContext viaShortcut validate = do
             liftIO $ atomicModifyIORef' (topDownContext ^. #buckets) $ \bs -> (caBucket : bs, ())
             fromValue r
             pure $! getIssues (scopes ^. typed) (vs ^. typed)
+
+-- | §3.4, step 4: in a partial run, a CA child is kept as it is when it isn't
+-- dirty, its bucket was claimed by the same certificate, and it would be 
+-- entered the way it was. It then takes its key, the way the CA would.
+--
+-- It's called with the context of the child, which still has the bucket of 
+-- the parent. 
+keepUnchangedChild :: MonadIO m => TopDownContext -> CaShortcut -> Scopes -> m Bool
+keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
+    case partial of
+        Just PartialRun {..}
+            | Just stored <- Map.lookup ski storedBuckets
+            , ski `Set.notMember` dirty
+            , stored.certKey == caShortcut.key
+            , Just details <- stored.details -> do
+                parentSki <- fmap (\(T2 s _) -> s) <$> readIORef (bucket ^. #claim)
+                if details.entry /= entered parentSki
+                    then pure False
+                    else atomically $ do
+                        visited <- readTVar visitedAkis
+                        if aki `Set.member` visited
+                            then pure False
+                            else do
+                                writeTVar visitedAkis $! Set.insert aki visited
+                                modifyTVar' kept $ Set.insert ski
+                                pure True
+        _ -> pure False
+  where
+    ski = caShortcut.ski
+    aki = toAKI ski
+    entered parentSki = CaEntry {
+            certKey           = caShortcut.key,
+            parentSki         = parentSki,
+            pathDepth         = currentPathDepth,
+            scopes            = scopes,
+            verifiedResources = verifiedResources,
+            overclaiming      = overclaimingHappened,
+            viaShortcut       = True
+        }
+
+-- | Forget what a partial run has done, to start it again from other CAs.
+-- What's been written to the shortcuts stays, it's what validation found.
+restartRun :: MonadIO m => TopDownContext -> m ()
+restartRun TopDownContext { allTas = AllTasTopDownContext { visitedKeys }, .. } = liftIO $ do
+    writeIORef buckets []
+    atomically $ do
+        writeTVar interruptedByLimit CanProceed
+        writeTVar treeSize 0
+        writeTVar fetcheables mempty
+        writeTVar rsyncPublicationPoints mempty
+        writeTVar visitedAkis mempty
+        writeTVar snapshotCandidates mempty
+        writeTVar pendingCas 0
+        for_ partial $ \p -> do
+            writeTVar (p ^. #kept) mempty
+            visitedByRun <- readTVar $ p ^. #visited
+            modifyTVar' visitedKeys (`Set.difference` visitedByRun)
+            writeTVar (p ^. #visited) mempty
 
 -- | The repository is to be fetched from a snapshot next time.
 rememberSnapshotCandidate :: MonadIO m => TopDownContext -> RrdpURL -> Set Text -> m ()

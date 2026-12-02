@@ -255,6 +255,7 @@ library
       RPKI.Validation.TopDown
       RPKI.Validation.TopDown.Bucket
       RPKI.Validation.TopDown.Context
+      RPKI.Validation.TopDown.Partial
       RPKI.Validation.TopDown.Shortcuts
       RPKI.Validation.TopDown.TaCert
       RPKI.Validation.Types

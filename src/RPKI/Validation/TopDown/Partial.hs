@@ -1,0 +1,64 @@
+{-# LANGUAGE StrictData #-}
+
+-- | What a partial run works out from the stored buckets of a TA: where to
+-- start and what is gone afterwards. See PER-CA-REVALIDATION.md, §3.4.
+module RPKI.Validation.TopDown.Partial where
+
+import           Data.Map.Strict                  (Map)
+import qualified Data.Map.Strict                  as Map
+import           Data.Maybe
+import           Data.Set                         (Set)
+import qualified Data.Set                         as Set
+
+import           RPKI.Domain
+import           RPKI.Validation.TopDown.Bucket
+
+
+-- | Step 2: a key with a bucket stays, a key without one is replaced by the
+-- buckets of the issuers of the certificates with that SKI, e.g. a new CA.
+-- If there are none, the CA is unknown and the key is dropped.
+resolveDirty :: Map SKI StoredBucket -> Map SKI [SKI] -> Set SKI -> Set SKI
+resolveDirty stored issuers dirty = Set.fromList
+    [ k | d <- Set.toList dirty,
+          k <- if d `Map.member` stored
+                    then [d]
+                    else filter (`Map.member` stored) $ Map.findWithDefault [] d issuers ]
+
+-- | Step 2: the keys to resume. A key with a dirty ancestor is reached from
+-- that ancestor.
+withoutDirtyAncestors :: Map SKI StoredBucket -> Set SKI -> Set SKI
+withoutDirtyAncestors stored dirty = Set.filter (not . dirtyAncestor Set.empty . parentOf) dirty
+  where
+    parentOf k = (.parentSki) =<< Map.lookup k stored
+    dirtyAncestor seen = \case
+        Nothing -> False
+        Just p
+            | p `Set.member` dirty -> True
+            -- Stored buckets don't make a loop, but a broken table shouldn't hang
+            | p `Set.member` seen  -> False
+            | otherwise            -> dirtyAncestor (Set.insert p seen) (parentOf p)
+
+-- | The keys under every stored bucket
+storedChildren :: Map SKI StoredBucket -> Map SKI (Set SKI)
+storedChildren stored = Map.fromListWith (<>)
+    [ (parent, Set.singleton ski) | (ski, b) <- Map.toList stored, Just parent <- [b.parentSki] ]
+
+-- | Step 6: the stored children of the CAs validated in the run that the run
+-- neither validated nor kept are gone, and so is everything under them. A key
+-- that was validated somewhere else in the tree stays.
+goneBuckets :: Map SKI StoredBucket -> Set SKI -> Set SKI -> Set SKI
+goneBuckets stored validated kept =
+    go Set.empty $ concatMap childrenOf $ Set.toList validated
+  where
+    children = storedChildren stored
+    childrenOf k = Set.toList $ Map.findWithDefault Set.empty k children
+    stays k = k `Set.member` validated || k `Set.member` kept
+    go gone = \case
+        [] -> gone
+        k : ks
+            | stays k || k `Set.member` gone -> go gone ks
+            | otherwise                       -> go (Set.insert k gone) (childrenOf k <> ks)
+
+-- | The bucket of the TA certificate
+rootBucket :: Map SKI StoredBucket -> Maybe (SKI, StoredBucket)
+rootBucket stored = listToMaybe [ (ski, b) | (ski, b) <- Map.toList stored, isNothing b.parentSki ]

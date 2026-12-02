@@ -231,7 +231,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir tals = do
     let worldVersion = instantToVersion now
 
     bases   <- DB.roTxT database $ \tx -> DB.getCurrentBuckets tx (map getTaName tals) mempty
-    results <- timedRound i $ validateMultipleTAs appContext worldVersion tals
+    results <- timedRound i $ validateMultipleTAs appContext worldVersion bases mempty tals
 
     -- Saved as a version after the last one that saved them, so that rounds 
     -- of the same moment can be saved too
@@ -345,7 +345,7 @@ saveIteration i appContext@AppContext {..} fixedNow tals = do
     now    <- maybe (unNow <$> thisInstant) pure fixedNow
     latest <- DB.roTxT database DB.getLatestVersion
     (vs, _) <- timedRound i $ 
-                runValidation appContext (nextWorldVersion latest now) tals
+                runValidation appContext (nextWorldVersion latest now) tals mempty
     let _ = vs :: ValidationState
     pure ()
 

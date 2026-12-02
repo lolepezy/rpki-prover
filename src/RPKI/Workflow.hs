@@ -58,6 +58,7 @@ import qualified RPKI.Store.Database               as DB
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
+import           RPKI.Validation.TopDown.Bucket (RevalidationScope (..))
 
 import           RPKI.AppContext
 import           RPKI.Metrics.Prometheus
@@ -608,15 +609,18 @@ reReadSlurm AppContext {..} =
 runValidation :: AppContext
             -> WorldVersion
             -> [TAL]
+            -- | How to validate the TAs, the ones that aren't here are validated whole
+            -> Map TaName RevalidationScope
             -> IO (ValidationState, Map TaName TaValidationResult)
-runValidation appContext@AppContext {..} worldVersion talsToValidate = do
+runValidation appContext@AppContext {..} worldVersion talsToValidate scopes = do
 
     -- C3: the buckets of the TAs as they are before the run, it writes what 
-    -- it changes in them
+    -- it changes in them. The TAs validated partially need more of them.
+    let partialTas = Map.keysSet $ Map.filter (/= WholeTa) scopes
     bucketBases <- DB.roTxT database $ \tx -> 
-                    DB.getCurrentBuckets tx (map getTaName talsToValidate) mempty
+                    DB.getCurrentBuckets tx (map getTaName talsToValidate) partialTas
 
-    results <- validateMultipleTAs appContext worldVersion talsToValidate
+    results <- validateMultipleTAs appContext worldVersion bucketBases scopes talsToValidate
 
     -- Hashing every bucket is done before the write transaction. A TA that 
     -- didn't finish has only some of its buckets, the stored ones stay.
