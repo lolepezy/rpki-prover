@@ -277,9 +277,11 @@ payloads, publication points, pending flag and next change.
   (`addUniqueVrpCountsToMetrics`, [Workflow.hs:632](src/RPKI/Workflow.hs#L632)) to the
   main process, which already computes `uniqueVrps`. It writes them with the common
   validations, as it does for SLURM problems.
-- **From Phase 4,** the per-TA `TaValidationResult` is derived from the index: the
-  union of fetcheables and rsync publication points, the number of pending CAs, and the
-  earliest next change. The worker then no longer needs the whole TA to report it.
+- **The per-TA `TaValidationResult` is derived from the index** (done in Phase 3,
+  to cut the fixed cost of partial runs): the union of fetcheables and rsync
+  publication points, the number of pending CAs, and the earliest next change, plus
+  what the worker found outside any bucket. The worker doesn't need the whole TA to
+  report it.
 - **At start-up** (`loadStoredAppState`), the index is loaded from the current rows:
   about 56k small blobs, the same row count the leaf-payload cache reads within its
   1.4 s full run.
@@ -634,6 +636,13 @@ These are ordered by value. Each one is optional.
 5. **Where per-TA metrics are aggregated.** In the worker, from the `state` blobs of
    the TAs a run touches (this plan), or as numeric per-bucket columns summed in SQL.
    Switch only if Phase 1 measurements show the blob aggregation is slow for RIPE.
+   - Decided 2026-12-01: in the worker, from the blobs.
+   - **Revisited 2026-12-02,** after B3 showed it was most of the fixed cost of a
+     partial run, when the maintainer asked to cut that cost first: nothing
+     aggregates in the worker anymore. A TA's row in `validation_outcomes` has what
+     isn't in its buckets (R5); the readers of a version add the issues and metrics
+     of its buckets (R6). The main process keeps counted totals of the TAs'
+     publication points, pending CAs and Prometheus counts in its index.
 6. **The worker reads the dirty keys from the database, instead of the fetcher pushing
    them.**
    - **As written,** Phase 4 has the fetcher decide what changed. It compares new
@@ -967,6 +976,12 @@ B3, Phase 3, offline (2026-12-02, `3900ef92` and `f959fd6e`, database version 74
   - `markAsValidated`, ~270 ms, as in a full run (B0's F);
   - GC, ~60% of the CPU, over the ~230 MB of stored buckets.
 
+B3 after cutting the fixed cost (2026-12-02, `a2f37a2e`, database version 76, the
+same base rebuilt at 76): a run of 1–100 random CAs 0.15–0.16 s wall and 0.15–0.21 s
+CPU; 1,000 CAs 0.62 s CPU; 10,000 unchanged at ~10 s; whole runs unchanged at 24 s.
+The replay's median window 0.155 s wall and 0.161 s CPU, the 122 windows 50 s CPU
+instead of 280 s, and reading the buckets 0–1 ms. Details in the change report.
+
 Proposed targets, for the maintainer to confirm:
 - **Phases 1 and 2:** validation CPU no more than 5% above B0, and unchanged rounds
   write no bucket rows.
@@ -1068,8 +1083,10 @@ This section is for whoever picks the work up in a new session or on another mac
 - F is to be reduced after Phase 1, not before. The cost of the content hash (Phase 1,
   about +16% worker CPU after Phase 2) was accepted for now, to be optimised later.
   Phase 3 came first.
-- A partial run has a fixed cost of ~2 s CPU (B3, §7.5), most of it decision 5's
-  aggregation, reading the buckets and GC. Decide what to do about it before Phase 4.
+- A partial run had a fixed cost of ~2 s CPU (B3, §7.5). The maintainer asked to cut
+  it before Phase 4, and it's down to ~0.2 s: no marking of used objects in partial
+  runs, no aggregation in the worker (decision 5 revisited), and buckets read when a
+  run needs them. What's left of the worker's cost is starting it (F).
 - A Phase 2 instance runs in `~/tmp/rpki/per-ca-validation/live` (HTTP 41771), next to
   the master instance; it's at database version 71, the branch at 74.
 - Line numbers in this file are as of `a8ffe373`.

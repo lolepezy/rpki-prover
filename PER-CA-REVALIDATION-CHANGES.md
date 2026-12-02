@@ -717,3 +717,146 @@ B3 is in §7.5 of the plan. In short, with the bench's `-N16`:
 - **`descendantsOf`** wasn't added: `goneBuckets` walks the stored parents in memory.
 - **Objects under kept CAs aren't marked as used,** so the cache cleanup needs the full
   pass more often than its 24 h until Phase 5.1.
+
+## Phase 3, continued — the fixed cost of a partial run
+
+Commits `6350bdda..a2f37a2e`, on top of the Phase 3 report. B3 showed that a partial
+run of a few CAs cost ~2 s CPU before it validated anything, and the maintainer asked
+to cut that before Phase 4. Four steps, each measured on its own with a run of one
+random CA (bench, `-N16`, medians of 3 rounds):
+
+| Step | Commit | Wall | CPU | Allocated | Read the buckets |
+|---|---|---|---|---|---|
+| Phase 3 as reported | `7cd3ff17` | 0.66 s | 1.76 s | 900 MB | ~370 ms |
+| 1. No marking of used objects when every TA is partial | `6350bdda` | 0.40 s | 0.97 s | 485 MB | ~370 ms |
+| 2. The main process puts a TA's publication points together | `3cb31182` | (with 3) | | | |
+| 3. The worker doesn't put a TA's validations together | `b56af747` | 0.17 s | 0.18 s | 36 MB | ~370 ms |
+| 4. A partial run reads only the buckets it needs | `a2f37a2e` | 0.15 s | 0.15 s | ~0 | ~0–75 ms |
+
+Decision 5 is revisited by steps 2 and 3, see the plan (§5).
+
+### 1. Size
+
+`git diff --numstat 7cd3ff17..a2f37a2e`, about 690 lines added and 270 removed:
+
+| File | Added | Removed | Group |
+|---|---|---|---|
+| `src/RPKI/Validation/TopDown/Partial.hs` | 145 | 34 | production |
+| `src/RPKI/Validation/TopDown.hs` | 117 | 82 | production |
+| `src/RPKI/BucketIndex.hs` | 107 | 23 | production |
+| `src/RPKI/Store/Database.hs` | 98 | 36 | production |
+| `src/RPKI/Workflow.hs` | 52 | 22 | production |
+| `src/RPKI/Validation/TopDown/Bucket.hs` | 42 | 9 | production |
+| `Context.hs`, `Prometheus.hs`, `SQLite.hs` | 27 | 17 | production |
+| `test/src/RPKI/Store/DatabaseSpec.hs`, `TopDownSpec.hs` | 68 | 29 | tests |
+| `perf/ValidateTAsBench.hs` | 47 | 30 | bench |
+
+New things:
+- **`Bucket`:** `BucketSummary` and `bucketSummary`; `SomeBuckets` gets the stored hashes
+  of the buckets it validated; `BucketDetails` has only the entry.
+- **`Partial`:** `StoredBuckets` (`storedFromMap`, `storedFromDb`, `afterRound`,
+  `parentOfStored`), and monadic `resolveDirtyM`, `withoutDirtyAncestorsM`,
+  `withAncestorsM`, `goneBucketsM` under the pure ones. `changedKeys` no longer takes
+  the due buckets.
+- **`BucketIndex`:** `TaTotals`, `countSummary`, `taSummary`; slices keep the next change
+  instead of anything else; `applyBucketChanges` takes the replaced summaries.
+- **`Database`:** `getStoredBuckets`, `getStoredChildren`, `getRootBucket`,
+  `getDueBuckets`, `getBucketIssuesAt`, `getBucketMetricsAt`; `BucketChanges.replaced`.
+  `getCurrentBuckets` reads no buckets for the TAs validated partially.
+- **Schema:** `ca_buckets.metrics`, the metrics apart from the issues in `state`.
+  `currentDatabaseVersion` is 76.
+- **`updatePrometheus`** takes the counts of the buckets per TA and per repository.
+
+### 2. Reading order
+
+1. [Partial.hs](src/RPKI/Validation/TopDown/Partial.hs) `StoredBuckets`: how a partial
+   run reads buckets, and a follow-up round on top of them.
+2. [BucketIndex.hs](src/RPKI/BucketIndex.hs) `TaTotals` and `countSummary`, then
+   `applyBucketChanges`.
+3. [Workflow.hs](src/RPKI/Workflow.hs), the success path of a run: `withBuckets` and
+   the Prometheus counts from the index; `readRunBase`.
+4. [Database.hs](src/RPKI/Store/Database.hs) `getValidationsPerTA`, `getMetricsPerTA`
+   and `getValidationOutcomes`: R6 in the readers.
+5. [TopDown.hs](src/RPKI/Validation/TopDown.hs) `validateTA` (what the worker gives),
+   `validateRounds` and `validatePartially` over the store.
+
+### 3. Existing functions that behave differently
+
+| Function | Before | After | Rule |
+|---|---|---|---|
+| `validateMultipleTAs` | Marked the objects every run visited | Only if a TA was validated whole | cache cleanup needs the full pass anyway (Phase 5.1) |
+| `validateTA` | Gave a TA's validations, publication points and pending CAs from its buckets | Gives what isn't in a bucket | R5, R6, §3.6 |
+| `runValidation` | Saved a TA's validations with its buckets' | Saves what isn't in a bucket | R5 |
+| `getValidationsPerTA`, `getMetricsPerTA`, `getValidationOutcomes` | The rows of the TAs | The rows and the buckets of the version | R6 |
+| The main process after a run | Took publication points, next change and pending CAs from the worker | Adds the index's totals of the TA | §3.6 |
+| `updatePrometheus` | Counts from the run's metrics | Plus the counts of the TAs' buckets from the index | §3.6 |
+| `getCurrentBuckets` | All buckets, with entries for partial TAs | All buckets for whole TAs, none for partial ones | §3.4, step 1 |
+
+### 4. Invariants
+
+| Invariant | Enforced in | Pinned by |
+|---|---|---|
+| A TA's totals in the index, caught up over versions, equal a fresh load | `countSummary`, `applyBucketChanges`, `getBucketChangesSince` | DatabaseSpec "Should bring the bucket index up to date over versions it skipped", now with publication points and metrics in the buckets |
+| What the main process puts together of a TA is what its buckets have | `taSummary` | bench: "the summaries of the TAs read back are their buckets'", `True` in every round |
+| A TA read through the readers is its row and its buckets | the readers | DatabaseSpec "Should read payload getters with fallback and active TA filtering" |
+| A partial run gives the buckets, issues, metrics and summaries a full run gives | everything above | `partial-diff.sh`, all 7 scenarios after every step |
+| A partial run reads the buckets it touches | `StoredBuckets`, the Database lookups | B3: reads of ~0–75 ms; "dirty CAs that weren't validated: 0" |
+
+### 5. Differences from master
+
+- **Behaviour:** none intended. `/api/validations`, `/api/metrics` and the UI read the
+  same issues and metrics, now put together when they're read.
+- **Cost moved to readers:** a request for a version's validations or metrics decodes
+  the states or metrics of all its buckets, a few hundred ms. They're user requests;
+  Prometheus doesn't read them.
+- **`partial-diff.sh`,** all seven scenarios, no differences, after steps 2, 3 and 4.
+  Its dump now takes issues, metrics and the main process's summaries through the
+  readers and the index.
+
+### 6. Numbers
+
+B3 again over the same base (rebuilt at version 76), the same runs and flags as in
+§7.5, medians of 3 rounds:
+
+| Run | Buckets validated | Wall before → after | CPU before → after | Allocated after | Read the buckets after |
+|---|---|---|---|---|---|
+| whole, all TAs | 56,575 | 3.10 → 3.12 s | 24.3 → 24.1 s | 13.1 GB | 190 ms |
+| 1 random CA | 1 | 0.66 → 0.15 s | 1.76 → 0.15 s | ~0 | 73 ms |
+| 10 | 10 | 0.75 → 0.15 s | 1.95 → 0.15 s | ~0 | 73 ms |
+| 100 | 101 | 0.69 → 0.16 s | 1.84 → 0.21 s | 30 MB | 85 ms |
+| 1,000 | 1,001 | 0.74 → 0.20 s | 2.45 → 0.62 s | 243 MB | 69 ms |
+| 10,000 | 10,087 | 1.51 → 1.30 s | 9.81 → 9.98 s | 5.6 GB | 80 ms |
+| the 10 CAs with most leaves | 10 | 1.07 → 0.68 s | 4.70 → 2.54 s | 1.2 GB | 0 ms |
+| replay, median of 122 30 s windows | 1 | 0.71 → 0.155 s | 2.15 → 0.161 s | | 310 → 0 ms |
+| replay, p90 | | 0.83 → 0.29 s | 2.48 → 0.61 s | | |
+
+- **The replay's 122 windows** took 50 s CPU instead of 280 s. At 15.3 windows an hour
+  with changes, partial runs would be ~6 s CPU an hour of validation, plus starting a
+  worker for each.
+- **The read of ~70 ms** in the random runs is the bench's own full read of the buckets
+  before it, to pick them, being collected: with dirty keys from a file, or in the
+  replay, reading the buckets takes 0–1 ms.
+- **Every run** validated every dirty CA.
+
+### 7. Where bugs would hide
+
+- **The counted totals in the index.** A catch-up subtracts what the replaced buckets
+  had at the index's version. A missed row would leave a total wrong until a reload;
+  a pruned version reloads everything (C2). The catch-up test compares with a fresh
+  load, with publication points and metrics that change between versions.
+- **The store of a partial run.** It reads in separate transactions during the run;
+  if another writer changes the TA's buckets meanwhile, C3 refuses the run's write.
+  A partial run that turns into a run of the whole TA reads all keys to find what's
+  gone; that path isn't covered by a test or a scenario.
+- **The readers.** A TA's row and its buckets must not both have the same metrics, or
+  they'd count twice: the worker saves only what isn't in a bucket, and the database
+  version was bumped so that no older row is read this way.
+
+### 8. Leftovers
+
+- What's left of a worker run is starting it (F, ~0.6 s wall on Linux) and its
+  version transaction; Phase 5.5 (small runs in the main process) would remove both.
+- Full runs still mark every object, ~0.5 s.
+- History note: the commits from `874eb26a` on were rewritten before pushing, to undo
+  trailing whitespace an edit helper had stripped from untouched lines. The content
+  is the same; the old history is on branch `per-ca-validation-ws-backup`.
