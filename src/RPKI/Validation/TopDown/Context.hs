@@ -506,17 +506,17 @@ moreVrps n = updateMetric @ValidationMetric @_ (#vrpCounter %~ (+n))
 
 -- | Mark validated objects in the database, i.e.
 applyValidationSideEffects :: (MonadIO m) =>
-                              AppContext -> AllTasTopDownContext -> m ()
+                              AppContext -> AllTasTopDownContext -> Bool -> m ()
 applyValidationSideEffects
     appContext@AppContext {..}
-    AllTasTopDownContext {..} = liftIO $ do        
-    (visitedSize, elapsed) <- timedMS $ do
-        vks <- readTVarIO visitedKeys            
-        rwTxT database $ \tx -> DB.markAsValidated tx vks worldVersion        
-        pure $! Set.size vks
-    
+    AllTasTopDownContext {..} markObjects = liftIO $ do
+    when markObjects $ do
+        (visitedSize, elapsed) <- timedMS $ do
+            vks <- readTVarIO visitedKeys
+            rwTxT database $ \tx -> DB.markAsValidated tx vks worldVersion
+            pure $! Set.size vks
+        logDebug logger [i|Marked #{visitedSize} objects as used, took #{elapsed}ms.|]
     liftIO $ reportCounters appContext topDownCounters        
-    logDebug logger [i|Marked #{visitedSize} objects as used, took #{elapsed}ms.|]
 
 -- This is to be able to print all counters as Int, not Identity Int
 newtype IdenticalShow a = IdenticalShow a

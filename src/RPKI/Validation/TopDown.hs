@@ -184,9 +184,19 @@ validateMultipleTAs appContext@AppContext {..} worldVersion bucketBases scopes t
         multiLocationKeys <- roTxT database DB.getMultiLocationShortcutChildren
         workPool <- newWorkPool
         allTas <- newAllTasTopDownContext worldVersion publicationPoints shortcutQueue multiLocationKeys workPool
-        withWorkers workPool workerCaps (validateThem allTas)
-            `IOExc.finally` 
-            applyValidationSideEffects appContext allTas
+        results <- withWorkers workPool workerCaps (validateThem allTas)
+                    `IOExc.onException` applyValidationSideEffects appContext allTas True
+        -- Marking rewrites the whole map of what was used when, that's most of 
+        -- what a run of a few CAs would cost. The objects a partial run visits 
+        -- are visited by the next run of the whole TA too, and until the cache 
+        -- cleanup goes by the buckets (Phase 5.1), such a run has to come more 
+        -- often than `shortLivedCacheLifeTime` anyway.
+        applyValidationSideEffects appContext allTas $ not $ all ranPartly results
+        pure results
+
+    ranPartly r = case r ^. #buckets of
+        Just (SomeBuckets _ _) -> True
+        _                      -> False
     
     validateThem allTas = do
         tas <- forM tals $ \tal -> do
