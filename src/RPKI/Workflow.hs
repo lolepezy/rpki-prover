@@ -374,7 +374,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                     -- version before it failed (C2)
                     DB.rwTxT database $ \tx -> do
                         DB.addCommonValidations tx worldVersion commonVS
-                    updatePrometheus (commonVS ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion
+                    updatePrometheus (commonVS ^. typed) mempty (workflowShared ^. #prometheusMetrics) worldVersion
                     pure Nothing
 
             case z of 
@@ -420,7 +420,11 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                     let topDownState = workerVS <> vs <> commonVS
                     logDebug logger [i|Validation result: 
 #{formatValidations (topDownState ^. typed)}.|]
-                    updatePrometheus (topDownState ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion                        
+                    -- §3.6: the counts of the buckets of the TAs are in the index
+                    let fromBuckets = foldMap (\ta -> let s = taSummary idx ta 
+                                                      in (s ^. #metricsByTa, s ^. #metricsByRepository))
+                                              (Map.keys outsideBuckets)
+                    updatePrometheus (topDownState ^. typed) fromBuckets (workflowShared ^. #prometheusMetrics) worldVersion
                     pure $ Just q
           where
             -- Serve the payloads of the buckets as the version. SLURM is read and

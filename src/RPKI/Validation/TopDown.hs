@@ -287,19 +287,17 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
                     & #buckets ?~ AllBuckets []
 
         Right RunOutcome {..} -> do
-            -- R6: the TA is what is of the TA and what is in its buckets, the
-            -- ones the run validated and the stored ones it didn't touch. Its 
-            -- payloads are only the ones of the former.
-            let untouchedDetails = mapMaybe (.details) untouched
-                payloads = mergedPayloads $ map (.payloads) produced
+            -- R6: the TA is what is of the TA and what is in its buckets. The
+            -- readers of a version and the main process put them together 
+            -- (§3.6), here are only what isn't in a bucket, and the payloads
+            -- of the buckets the run validated.
+            let payloads = mergedPayloads $ map (.payloads) produced
             -- What isn't in a bucket, the main process adds the buckets (§3.6)
             outside <- atomically $ builtPPs $ topDownContext ^. #bucket
             pure $ TopDownResult {
                     payloads               = payloads,
                     roas                   = payloads ^. #roas,
-                    topDownValidations     = taValidations 
-                                          <> foldMap (.state) produced 
-                                          <> foldMap (.state) untouchedDetails,
+                    topDownValidations     = taValidations,
                     discoveredRepositories = outside ^. #fetcheables,
                     rsyncPublicationPoints = outside ^. #rsyncPublicationPoints,
                     -- An object that's not valid yet is used once it becomes 
@@ -334,8 +332,6 @@ data RunOutcome = RunOutcome {
         -- | The stored ones that are gone. Nothing if the whole TA was 
         -- validated, then the ones it didn't validate are.
         gone      :: Maybe (Set SKI),
-        -- | The stored ones the run didn't touch
-        untouched :: [StoredBucket],
         -- | The certificates waiting for keys that others have
         claimants :: Set Claimant
     }
@@ -392,7 +388,6 @@ validateRounds appContext topDownContext repos taCert scope storedClaimants = do
                     gone      = if whole 
                                     then Nothing 
                                     else Just $ Map.keysSet stored `Set.difference` Map.keysSet current,
-                    untouched = Map.elems $ current `Map.withoutKeys` Map.keysSet producedAll,
                     claimants = Set.filter (stillWaiting current) claimants
                 }
             else do
@@ -417,7 +412,7 @@ storedBucket b = StoredBucket {
         contentHash = b ^. #contentHash,
         nextChange  = b ^. #nextChange,
         manifest    = b ^. #manifest,
-        details     = Just $ BucketDetails (b ^. #entry) (b ^. #state) (b ^. #pps)
+        details     = Just $ BucketDetails (b ^. #entry)
     }
 
 {- | §3.4: validate the dirty CAs of a TA with what's changed under them, and

@@ -39,6 +39,7 @@ module RPKI.Store.Database (
     saveTaValidations, getTaValidations,
     versionsBackwards, previousVersion, getLatestVersion,
     getValidationsPerTA, getMetricsPerTA, getCommonMetrics, getCommonValidations,
+    getBucketIssuesAt, getBucketMetricsAt,
     getValidationOutcomes,
     getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps, getSpls,
     saveValidationVersion, deleteValidationVersion,
@@ -167,7 +168,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 75
+currentDatabaseVersion = 76
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1021,11 +1022,24 @@ getLatestPerTA (Tx conn) column version = liftIO $
         [":version" := version]
 
 
+-- | The rows of the TAs have what isn't in a bucket (R5), a TA is that and
+-- what its buckets of the version have (R6)
 getValidationsPerTA :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Validations)
-getValidationsPerTA tx = getLatestPerTA tx "validations"
+getValidationsPerTA tx version = (<>) <$> getLatestPerTA tx "validations" version <*> getBucketIssuesAt tx version
 
 getMetricsPerTA :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Metrics)
-getMetricsPerTA tx = getLatestPerTA tx "metrics"
+getMetricsPerTA tx version = (<>) <$> getLatestPerTA tx "metrics" version <*> getBucketMetricsAt tx version
+
+-- | What the buckets of a version have of the issues of the TAs
+getBucketIssuesAt :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Validations)
+getBucketIssuesAt (Tx conn) version = liftIO $ do
+    rows <- bucketPayloadsAt conn "state" Nothing version
+    pure $ PerTA $ MonoidalMap.fromListWith (<>) [ (ta, vs ^. typed @Validations) | (ta, vs :: ValidationState) <- rows ]
+
+-- | What the buckets of a version have of the metrics of the TAs
+getBucketMetricsAt :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Metrics)
+getBucketMetricsAt (Tx conn) version = liftIO $
+    PerTA . MonoidalMap.fromListWith (<>) <$> bucketPayloadsAt conn "metrics" Nothing version
 
 getCommonMetrics :: MonadIO m => Tx mode -> WorldVersion -> m Metrics
 getCommonMetrics tx = getLatestCommon tx "metrics"
@@ -1062,7 +1076,10 @@ getValidationOutcomes (Tx conn) version = liftIO $ do
             [ (TaName taName, (deserialiseCompressed v, deserialiseCompressed m))
             | (taName, v, m) <- perTaRows
             ]
-    pure (commonV, commonM, perTa)
+    -- R6: and what the buckets of the TAs have
+    issues  <- getBucketIssuesAt (Tx conn) version
+    metrics <- getBucketMetricsAt (Tx conn) version
+    pure (commonV, commonM, perTa <> fmap (, mempty) issues <> fmap (mempty, ) metrics)
 
 -- Payloads are in the buckets of the CAs (§3.5): the ones of a version are the
 -- rows with valid_from <= V AND (valid_to IS NULL OR valid_to > V).
@@ -1187,16 +1204,15 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
                 rows <- query conn
                     [sql|
                         SELECT ski, cert_key, parent_ski, content_hash, next_change, 
-                               mft_key, crl_key, mft_digest, crl_digest, entry, state, metrics, pps
+                               mft_key, crl_key, mft_digest, crl_digest, entry
                         FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
                     |] (Only ta)
+                -- The entry is decoded lazily, a partial run needs few of them
                 pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
                                 (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $
-                                BucketDetails (deserialiseCompressed entry)
-                                              (stateOf state metrics)
-                                              (deserialiseCompressed pps))
+                                BucketDetails (deserialiseCompressed entry))
                      | ((ski, certKey, parentSki, hash, nextChange) 
-                            :. (mftKey, crlKey, mftDigest, crlDigest, entry, state, metrics, pps)) <- rows ]
+                            :. (mftKey, crlKey, mftDigest, crlDigest, entry)) <- rows ]
             else do
                 rows <- query conn
                     [sql|
@@ -1218,10 +1234,6 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
 
     manifestOf mftKey crlKey mftDigest crlDigest = 
         BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
-
-    stateOf :: Maybe BS.ByteString -> Maybe BS.ByteString -> ValidationState
-    stateOf state metrics = maybe mempty deserialiseCompressed state
-                                & typed @Metrics .~ maybe mempty deserialiseCompressed metrics
 
 -- | The keys whose CAs issued certificates with this SKI. A key without a 
 -- bucket is under one of them, if it's anywhere (§3.4, step 2).

@@ -1266,9 +1266,12 @@ shouldReadValidationOutcomePayloadQueries io = do
         expectedGbrsV3 = Just $ Set.unions $ fmap (gbrs . fst) expectedPerTaV3
         expectedBgpsV3 = Just $ Set.unions $ fmap (bgpCerts . fst) expectedPerTaV3
         expectedSplsV3 = Just $ Set.unions $ fmap (spls . fst) expectedPerTaV3
-        expectedValidationsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
-        expectedMetricsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
-        expectedOutcomesV3 = fmap (\(_, vs) -> (vs ^. typed, vs ^. typed)) expectedPerTaV3
+        -- R6: a TA is its row and what its buckets of the version have
+        withBucket = PerTA $ MonoidalMap.mapWithKey
+                        (\ta (p, vs) -> vs <> payloadBucket ta 1 p ^. #state) (unPerTA expectedPerTaV3)
+        expectedValidationsV3 = fmap (^. typed) withBucket
+        expectedMetricsV3 = fmap (^. typed) withBucket
+        expectedOutcomesV3 = fmap (\vs -> (vs ^. typed, vs ^. typed)) withBucket
         expectedLatestVersionsAll = toPerTA
             [ (ripe, worldVersion2)
             , (apnic, worldVersion1)
@@ -1329,9 +1332,11 @@ shouldReadValidationOutcomePayloadQueries io = do
             , (afrinic, afrinicV3)
             ]
         expectedRoasActive = fmap (roas . fst) expectedPerTaActive
-        expectedValidationsActive = fmap (\(_, vs) -> vs ^. typed) expectedPerTaActive
-        expectedMetricsActive = fmap (\(_, vs) -> vs ^. typed) expectedPerTaActive
-        expectedOutcomesActive = fmap (\(_, vs) -> (vs ^. typed, vs ^. typed)) expectedPerTaActive
+        withBucketActive = PerTA $ MonoidalMap.mapWithKey 
+                            (\ta (p, vs) -> vs <> payloadBucket ta 1 p ^. #state) (unPerTA expectedPerTaActive)
+        expectedValidationsActive = fmap (^. typed) withBucketActive
+        expectedMetricsActive = fmap (^. typed) withBucketActive
+        expectedOutcomesActive = fmap (\vs -> (vs ^. typed, vs ^. typed)) withBucketActive
         expectedLatestVersionsActive = toPerTA
             [ (ripe, worldVersion2)
             , (afrinic, worldVersion3)

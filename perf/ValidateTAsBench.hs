@@ -103,7 +103,7 @@ import           RPKI.Domain             (EarliestValidityChange (..), KI (..), 
                                           URI (..), ValidationRFC (..), mkKI)
 import           RPKI.Reporting          (ValidationState)
 import           RPKI.Domain.Vrps        (estimateVrpCountRoas, toVrps, vrpsCount)
-import           RPKI.Domain             (PerTA (..), perTA)
+import           RPKI.Domain             (PerTA (..), getForTA, perTA)
 import           RPKI.BucketIndex        (emptyBucketIndex, loadBucketIndex, taSummary)
 import           RPKI.RTR.UniqueVrps     (toUniqueVrps)
 import           RPKI.Logging
@@ -444,7 +444,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
         putStrLn $ "          validation issues:\n" <> Text.unpack (formatValidations (allValidations ^. #validations))
 
     forM_ dumpDir $ \dir -> do
-        dumpResults dir appContext worldVersion results
+        dumpResults dir appContext worldVersion saveVersion results
         printf "          dumped to %s\n" dir
 
 
@@ -502,8 +502,16 @@ timedRound i f = do
 
 -- | Everything a validation produced, as sorted text with one item per line
 -- and without timings, so that runs of two builds can be compared with `diff`.
-dumpResults :: FilePath -> AppContext -> WorldVersion -> Map TaName TopDownResult -> IO ()
-dumpResults dir AppContext {..} worldVersion results = do
+dumpResults :: FilePath -> AppContext -> WorldVersion -> WorldVersion -> Map TaName TopDownResult -> IO ()
+dumpResults dir AppContext {..} worldVersion saveVersion results = do
+    -- R6: a TA is what the run found outside its buckets and what they have,
+    -- as the readers of the version put them together
+    (bucketIssues, bucketMetrics) <- DB.roTxT database $ \tx -> 
+        (,) <$> DB.getBucketIssuesAt tx saveVersion <*> DB.getBucketMetricsAt tx saveVersion
+    let validationsOf taName r = r ^. #topDownValidations . #validations 
+                                    <> fromMaybe mempty (getForTA bucketIssues taName)
+        metricsOf taName r = r ^. #topDownValidations . #topDownMetric 
+                                    <> fromMaybe mempty (getForTA bucketMetrics taName)
     createDirectoryIfMissing True dir
     writeLines "vrps.txt"
         [ line [ta, show k, show vrps]
@@ -517,8 +525,9 @@ dumpResults dir AppContext {..} worldVersion results = do
         | (ta, r) <- tas ]
     writeLines "issues.txt"
         [ line [ta, show scope, show issue]
-        | (ta, r) <- tas
-        , let Validations vs = r ^. #topDownValidations . #validations
+        | (taName, r) <- Map.toList results
+        , let ta = Text.unpack $ unTaName taName
+        , let Validations vs = validationsOf taName r
         , (scope, issues) <- Map.toList vs
         , issue <- Set.toList issues ]
     writeLines "metrics.txt" $ concat
@@ -526,8 +535,9 @@ dumpResults dir AppContext {..} worldVersion results = do
           | (scope, m) <- MonoidalMap.toList $ unMetricMap $ metrics ^. #validationMetrics ] <>
           [ line [ta, "vrpCounts", show $ metrics ^. #vrpCounts]
           , line [ta, "traces", show $ r ^. #topDownValidations . #traces] ]
-        | (ta, r) <- tas
-        , let metrics = r ^. #topDownValidations . #topDownMetric ]
+        | (taName, r) <- Map.toList results
+        , let ta = Text.unpack $ unTaName taName
+        , let metrics = metricsOf taName r ]
     -- What the main process puts together of the buckets of the TAs (§3.6), 
     -- and what the worker found outside them
     current <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing

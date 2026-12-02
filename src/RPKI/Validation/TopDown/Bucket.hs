@@ -180,12 +180,9 @@ data StoredBucket = StoredBucket {
     }
     deriving stock (Show, Eq, Generic)
 
--- | Decoded when they're used: a partial run needs few of the entries, and 
--- the states and publication points of the buckets it doesn't validate.
-data BucketDetails = BucketDetails {
-        entry :: ~CaEntry,
-        state :: ~ValidationState,
-        pps   :: ~BucketPPs
+-- | Decoded when it's used: a partial run needs few of the entries
+newtype BucketDetails = BucketDetails {
+        entry :: CaEntry
     }
     deriving stock (Show, Eq, Generic)
 
