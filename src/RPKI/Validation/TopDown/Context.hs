@@ -275,9 +275,9 @@ rememberNotValidAfter TopDownContext {..} notAfter =
     liftIO $ atomically $ modifyTVar' (bucket ^. #nextChange) (<> EarliestValidityChange notAfter)
 
 -- | The manifest and the CRL that the CA is validated with, for its bucket
-rememberManifest :: MonadIO m => TopDownContext -> ObjectKey -> ObjectKey -> m ()
-rememberManifest TopDownContext {..} mftKey crlKey = 
-    liftIO $ writeIORef (bucket ^. #manifest) $ Just $ T2 mftKey crlKey
+rememberManifest :: MonadIO m => TopDownContext -> BucketManifest -> m ()
+rememberManifest TopDownContext {..} manifest = 
+    liftIO $ writeIORef (bucket ^. #manifest) $ Just manifest
 
 -- | R2: the CA claims the key. Only then it gets a bucket.
 claimBucket :: MonadIO m => TopDownContext -> SKI -> ObjectKey -> m ()

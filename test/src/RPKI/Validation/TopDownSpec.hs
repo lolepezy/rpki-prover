@@ -538,8 +538,9 @@ shouldPlanManifests = do
             notAfter       = notAfter_,
             serial         = Serial 1,
             manifestNumber = Serial (fromIntegral k),
-            crlShortcut    = CrlShortcut (objectKey 1000) notBefore_ notAfter_,
-            hasIssues      = False
+            crlShortcut    = CrlShortcut (objectKey 1000) notBefore_ notAfter_ (testHash "crl"),
+            hasIssues      = False,
+            contentDigest  = testHash "digest"
         }
 
 
@@ -688,7 +689,8 @@ shouldKeepCaInItsOwnBucket =
                 HU.assertEqual "What the root reported" [NoMFTButCachedMft (toAKI rootSki)] (warnings rootBucket)
                 HU.assertEqual "What the child reported" [NoMFTButCachedMft (toAKI childSki)] (warnings childBucket)
                 HU.assertEqual "The manifest of the child's shortcut"
-                    (Just $ T2 childMftKey childCrlKey) (childBucket ^. #manifest)
+                    (Just $ BucketManifest childMftKey childCrlKey (testHash "digest") (testHash "crl")) 
+                    (childBucket ^. #manifest)
                 -- Every new manifest of the root would change it otherwise
                 let Scopes { validationScope = Scope childScope } = childBucket ^. #entry . #scopes
                 HU.assertBool "The child is entered in the scope of the root, not of its manifest"
@@ -763,7 +765,7 @@ shouldPlanPartialRuns :: HU.Assertion
 shouldPlanPartialRuns = do
     let ski n = SKI $ mkKI $ BS.replicate 20 n
         keys = Set.fromList . map ski
-        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing Nothing
         stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
                                 (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
     HU.assertEqual "A key without a bucket is its issuers' that have one"
@@ -1035,7 +1037,7 @@ caEntry c = MftEntry "a.cer" (CaChild c (Serial 2)) (Just ValidCaChild)
 treeShortcut :: ObjectKey -> ObjectKey -> [(ObjectKey, MftEntry)] -> MftShortcut
 treeShortcut mftKey crlKey entries = testMftShortcut entries 
     & #key .~ mftKey & validNow 
-    & #crlShortcut .~ CrlShortcut crlKey (momentAfter fixtureTime (-3600)) (momentAfter fixtureTime 3600)
+    & #crlShortcut .~ CrlShortcut crlKey (momentAfter fixtureTime (-3600)) (momentAfter fixtureTime 3600) (testHash "crl")
 
 writeShortcuts :: AppContext -> [(AKI, MftShortcut)] -> IO ()
 writeShortcuts appContext shortcuts = do
@@ -1147,8 +1149,9 @@ shortcutMetaUntil now notAfter_ = DB.MftShortcutMeta {
         notAfter       = notAfter_,
         serial         = Serial 1,
         manifestNumber = Serial 1,
-        crlShortcut    = CrlShortcut (objectKey 3) (momentAfter now (-3600)) notAfter_,
-        hasIssues      = False
+        crlShortcut    = CrlShortcut (objectKey 3) (momentAfter now (-3600)) notAfter_ (testHash "crl"),
+        hasIssues      = False,
+        contentDigest  = testHash "digest"
     }
 
 -- | A manifest of the AKI that is known, but whose object is not a manifest,
@@ -1192,8 +1195,9 @@ testMftShortcut entries = MftShortcut {
         notAfter       = Instant 1,
         serial         = Serial 1,
         manifestNumber = Serial 1,
-        crlShortcut    = CrlShortcut (objectKey 101) (Instant 0) (Instant 1),
-        hasIssues      = False
+        crlShortcut    = CrlShortcut (objectKey 101) (Instant 0) (Instant 1) (testHash "crl"),
+        hasIssues      = False,
+        contentDigest  = testHash "digest"
     }
 
 testCaShortcut :: ObjectKey -> CaShortcut

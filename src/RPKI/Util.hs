@@ -59,6 +59,13 @@ manifestContentDigest Manifest { mftEntries } =
         [ [encodeUtf8 fileName, "\0", BSS.fromShort $ unHash hash]
         | MftPair {..} <- List.sort $ filter (not . isCrlEntry) mftEntries ]
 
+-- | Of the serials a CRL revokes: a new CRL with the same one changes nothing
+-- for what it's the CRL of (decision 3 in PER-CA-REVALIDATION.md)
+revokedSerialsDigest :: Foldable f => f Serial -> Hash
+revokedSerialsDigest serials =
+    mkHash $ S256.finalize $ S256.updates S256.init
+        [ encodeUtf8 (Text.pack $ show n) <> "," | Serial n <- List.sort $ toList serials ]
+
 unhex :: BS.ByteString -> Maybe BS.ByteString
 unhex hexed = either (const Nothing) Just $ Hex.decode hexed    
 {-# INLINE unhex #-}

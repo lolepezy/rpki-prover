@@ -412,6 +412,7 @@ storedBucket b = StoredBucket {
         parentSki   = b ^. #entry . #parentSki,
         contentHash = b ^. #contentHash,
         nextChange  = b ^. #nextChange,
+        manifest    = b ^. #manifest,
         details     = Just $ BucketDetails (b ^. #entry) (b ^. #state) (b ^. #pps)
     }
 
@@ -896,7 +897,8 @@ validateManifests
     onlyCollectPayloads meta@DB.MftShortcutMeta{..} = do
         let crlKey = crlShortcut.key
         markAsUsed topDownContext crlKey
-        rememberManifest topDownContext key crlKey
+        rememberManifest topDownContext $ 
+            BucketManifest key crlKey contentDigest crlShortcut.revokedDigest
         lightChildren <- roTxT database $ \tx -> DB.getMftShorcutChildrenLight tx aki
         -- A CA certificate validated in full is a new one (or a troubled one) and its
         -- resources may be different from the ones the shortcuts of its children were
@@ -1071,7 +1073,9 @@ manifestFullValidation
         -- revocation as well, this is clearly an error
         validMft <- validateMft (config ^. #validationConfig . typed)
                                 now mft (fullCa ^. #payload) validCrl verifiedResources
-        rememberManifest topDownContext mftKey crlKey
+        rememberManifest topDownContext $ 
+            BucketManifest mftKey crlKey (manifestContentDigest $ mft ^. #content) 
+                (revokedSerialsDigest $ validCrlObject ^. #signCrl . #revokedSerials)
 
         let ValidityPeriod { notAfter = mftNotAfter } = manifestValidityPeriod mft
         rememberNotValidAfter topDownContext mftNotAfter

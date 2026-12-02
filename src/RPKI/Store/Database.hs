@@ -167,7 +167,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 72
+currentDatabaseVersion = 73
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -186,6 +186,7 @@ data MftShortcutMeta = MftShortcutMeta
     , manifestNumber :: Serial
     , crlShortcut    :: CrlShortcut
     , hasIssues      :: Bool
+    , contentDigest  :: Hash
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -1163,22 +1164,28 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
             then do
                 rows <- query conn
                     [sql|
-                        SELECT ski, cert_key, parent_ski, content_hash, next_change, entry, state, pps
+                        SELECT ski, cert_key, parent_ski, content_hash, next_change, 
+                               mft_key, crl_key, mft_digest, crl_digest, entry, state, pps
                         FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
                     |] (Only ta)
-                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) $ Just $
+                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
+                                (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $
                                 BucketDetails (deserialiseCompressed entry)
                                               (maybe mempty deserialiseCompressed state)
                                               (deserialiseCompressed pps))
-                     | (ski, certKey, parentSki, hash, nextChange, entry, state, pps) <- rows ]
+                     | ((ski, certKey, parentSki, hash, nextChange) 
+                            :. (mftKey, crlKey, mftDigest, crlDigest, entry, state, pps)) <- rows ]
             else do
                 rows <- query conn
                     [sql|
-                        SELECT ski, cert_key, parent_ski, content_hash, next_change
+                        SELECT ski, cert_key, parent_ski, content_hash, next_change, 
+                               mft_key, crl_key, mft_digest, crl_digest
                         FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
                     |] (Only ta)
-                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) Nothing)
-                     | (ski, certKey, parentSki, hash, nextChange) <- rows ]
+                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
+                                (manifestOf mftKey crlKey mftDigest crlDigest) Nothing)
+                     | ((ski, certKey, parentSki, hash, nextChange) 
+                            :. (mftKey, crlKey, mftDigest, crlDigest)) <- rows ]
         claimants <- query conn 
             "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
         pure (taName, BucketBase (fromOnly <$> listToMaybe heads) (Map.fromList buckets) 
@@ -1186,6 +1193,9 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
   where
     nextChangeOf :: Int64 -> EarliestValidityChange
     nextChangeOf = EarliestValidityChange . Instant
+
+    manifestOf mftKey crlKey mftDigest crlDigest = 
+        BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
 
 -- | The keys whose CAs issued certificates with this SKI. A key without a 
 -- bucket is under one of them, if it's anywhere (§3.4, step 2).
@@ -1260,10 +1270,10 @@ saveBuckets (Tx conn) version writes = liftIO $
             [sql|
                 INSERT INTO ca_buckets
                     (ta_name, ski, valid_from, valid_to, parent_ski, cert_key, mft_key, crl_key,
-                     entry, next_change, object_count, content_hash,
+                     mft_digest, crl_digest, entry, next_change, object_count, content_hash,
                      roas, aspas, spls, bgps, gbrs, state, pps)
                 VALUES (:ta_name, :ski, :valid_from, NULL, :parent_ski, :cert_key, :mft_key, :crl_key,
-                        :entry, :next_change, :object_count, :content_hash,
+                        :mft_digest, :crl_digest, :entry, :next_change, :object_count, :content_hash,
                         :roas, :aspas, :spls, :bgps, :gbrs, :state, :pps)
             |]
             [ ":ta_name"      := ta
@@ -1271,8 +1281,10 @@ saveBuckets (Tx conn) version writes = liftIO $
             , ":valid_from"   := version
             , ":parent_ski"   := parentSki
             , ":cert_key"     := certKey
-            , ":mft_key"      := fmap (\(T2 m _) -> m) manifest
-            , ":crl_key"      := fmap (\(T2 _ c) -> c) manifest
+            , ":mft_key"      := fmap (.mftKey) manifest
+            , ":crl_key"      := fmap (.crlKey) manifest
+            , ":mft_digest"   := fmap (.mftDigest) manifest
+            , ":crl_digest"   := fmap (.crlDigest) manifest
             , ":entry"        := serialiseCompressed entry
             , ":next_change"  := let EarliestValidityChange (Instant t) = nextChange in t
             , ":object_count" := objectCount

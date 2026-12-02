@@ -635,6 +635,9 @@ schemaDDL =
             cert_key     INTEGER NOT NULL,
             mft_key      INTEGER,
             crl_key      INTEGER,
+            -- The digests of the manifest's objects and of the CRL's revoked serials
+            mft_digest   BLOB,
+            crl_digest   BLOB,
             entry        BLOB    NOT NULL,
             next_change  INTEGER,
             object_count INTEGER NOT NULL,

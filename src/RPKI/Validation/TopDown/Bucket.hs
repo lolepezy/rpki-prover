@@ -66,11 +66,24 @@ data BucketPPs = BucketPPs {
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
 
+-- | The manifest and the CRL a CA was validated with. A new manifest or CRL
+-- with the same digest changes nothing for the CA (decisions 3 and 6).
+data BucketManifest = BucketManifest {
+        mftKey    :: ObjectKey,
+        crlKey    :: ObjectKey,
+        -- | `manifestContentDigest`, of the objects on the manifest
+        mftDigest :: Hash,
+        -- | `revokedSerialsDigest`, of the serials the CRL revokes
+        crlDigest :: Hash
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
 data CaBucket = CaBucket {
         key         :: BucketKey,
         entry       :: CaEntry,
         -- | The manifest and the CRL that were used, none if the CA failed
-        manifest    :: Maybe (T2 ObjectKey ObjectKey),
+        manifest    :: Maybe BucketManifest,
         payloads    :: Payloads,
         state       :: ValidationState,
         pps         :: BucketPPs,
@@ -127,6 +140,7 @@ data StoredBucket = StoredBucket {
         parentSki   :: Maybe SKI,
         contentHash :: Hash,
         nextChange  :: EarliestValidityChange,
+        manifest    :: Maybe BucketManifest,
         -- | Read only for the TAs that are validated partially
         details     :: Maybe BucketDetails
     }
@@ -157,7 +171,7 @@ data PayloadBuilder = PayloadBuilder {
 data BucketBuilder = BucketBuilder {
         -- | The SKI and the certificate that claimed it (R2)
         claim       :: IORef (Maybe (T2 SKI ObjectKey)),
-        manifest    :: IORef (Maybe (T2 ObjectKey ObjectKey)),
+        manifest    :: IORef (Maybe BucketManifest),
         payloads    :: PayloadBuilder,
         nextChange  :: TVar EarliestValidityChange,
         fetcheables :: TVar Fetcheables,
