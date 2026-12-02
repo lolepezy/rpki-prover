@@ -49,6 +49,10 @@
 -- buckets of a TA were saved, and the buckets that are due, as a validation
 -- worker does (decision 6). A TA without buckets is validated whole.
 --
+-- `--replay=FILE` runs a partial round for every group of lines in FILE, each
+-- line a group name and a hex SKI, in the order of the groups, instead of the
+-- repeats: e.g. the CAs that changed in every 30 s window of a day.
+--
 -- `--die-before-save` stops after validation, before the buckets are saved,
 -- as a validation worker that is killed there.
 --
@@ -134,7 +138,7 @@ main = do
     (flags, args) <- List.partition ("--" `List.isPrefixOf`) <$> getArgs
     let knownFlag f = f `elem` ["--full", "--reconsidered", "--strict-manifests", "--debug", "--save", "--die-before-save"]
                    || any (`List.isPrefixOf` f) ["--now=", "--dump=", "--tas=", "--max-depth=", "--max-tree-size=", 
-                                                 "--max-repositories=", "--dirty="]
+                                                 "--max-repositories=", "--dirty=", "--replay="]
     -- A mistyped flag would quietly compare the wrong things
     case filter (not . knownFlag) flags of
         []      -> pure ()
@@ -214,11 +218,19 @@ main = do
         printf "capabilities (RTS -N): %d, +RTS -T stats enabled: %s\n" caps (show statsEnabled)
         printf "repeats: %d\n\n" repeats
 
-        forM_ [1 .. repeats] $ \i -> do
-            let dumpTo d = if repeats == 1 then d else d </> show i
-            if hasFlag "--save"
-                then saveIteration i appContext fixedNow dirty tals
-                else runIteration i appContext fixedNow (dumpTo <$> dumpDir) dirty (hasFlag "--die-before-save") tals
+        case [ f | Just f <- map (List.stripPrefix "--replay=") flags ] of 
+            replayFile : _ -> do
+                groups <- replayGroups replayFile
+                forM_ (zip [1 ..] groups) $ \(i, keys) -> do
+                    -- Every round a version of its own
+                    let roundNow = (\(Instant t) -> Instant (t + fromIntegral i * 1_000_000_000)) <$> fixedNow
+                    runIteration i appContext roundNow Nothing (Just $ DirtyKeys keys) False tals
+            [] -> 
+                forM_ [1 .. repeats] $ \i -> do
+                    let dumpTo d = if repeats == 1 then d else d </> show i
+                    if hasFlag "--save"
+                        then saveIteration i appContext fixedNow dirty tals
+                        else runIteration i appContext fixedNow (dumpTo <$> dumpDir) dirty (hasFlag "--die-before-save") tals
   where
     readMaybe s = case reads s of
         [(n, "")] -> Just n
@@ -246,7 +258,16 @@ ensureTals logger talDir =
 
 
 -- | Which CAs a partial run starts from
-data DirtySpec = DirtyFromFile FilePath | DirtyRandom Int | DirtyDue | DirtyLog
+data DirtySpec = DirtyFromFile FilePath | DirtyRandom Int | DirtyDue | DirtyLog | DirtyKeys [SKI]
+
+-- | The groups of SKIs of a replay file, in the order they first appear
+replayGroups :: FilePath -> IO [[SKI]]
+replayGroups f = do
+    ls <- lines <$> readFile f
+    let rows = [ (g, SKI $ mkKI bytes) | [g, hex] <- map words ls, Right bytes <- [B16.decode $ C8.pack hex] ]
+        order = List.nub $ map fst rows
+        byGroup = Map.fromListWith (flip (<>)) [ (g, [ski]) | (g, ski) <- rows ]
+    pure [ Map.findWithDefault [] g byGroup | g <- order ]
 
 parseDirty :: String -> DirtySpec
 parseDirty s
@@ -278,6 +299,7 @@ validationRequests AppContext {..} now dirty tals = do
                          , Right bytes <- [B16.decode $ C8.pack hex]
                          , ta <- maybe taNames pure tas ]
                 DirtyLog -> pure []
+                DirtyKeys keys' -> pure [ (ta, ski) | ski <- keys', ta <- taNames ]
             pure $ Map.fromListWith (\(ValidateSome a) (ValidateSome b) -> ValidateSome (a <> b)) $
                 [ (ta, ValidateSome $ Set.singleton ski) | (ta, ski) <- keys ] <> 
                 [ (ta, ValidateSome mempty) | ta <- taNames ]
