@@ -46,6 +46,7 @@ module RPKI.Store.Database (
     BucketBase(..), BucketWrites(..), SavedBuckets(..),
     getCurrentBuckets, prepareBucketWrites, saveBuckets,
     issuersOfSki, getCaShortcutByKey, getChangeLogHead, getObjectChanges,
+    getStoredBuckets, getStoredChildren, getRootBucket, getDueBuckets,
     BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
@@ -1196,23 +1197,12 @@ instance Monoid SavedBuckets where
 -- the ones the head wrote. The TAs to validate partially get the details of 
 -- their buckets too.
 getCurrentBuckets :: MonadIO m => Tx mode -> [TaName] -> Set.Set TaName -> m (Map.Map TaName BucketBase)
-getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
+getCurrentBuckets (Tx conn) taNames partially = liftIO $
     fmap Map.fromList $ forM taNames $ \taName@(TaName ta) -> do
         heads <- query conn "SELECT version, seen_seq FROM ta_sync WHERE ta_name = ?" (Only ta)
-        buckets <- if taName `Set.member` withDetails
-            then do
-                rows <- query conn
-                    [sql|
-                        SELECT ski, cert_key, parent_ski, content_hash, next_change, 
-                               mft_key, crl_key, mft_digest, crl_digest, entry
-                        FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
-                    |] (Only ta)
-                -- The entry is decoded lazily, a partial run needs few of them
-                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
-                                (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $
-                                BucketDetails (deserialiseCompressed entry))
-                     | ((ski, certKey, parentSki, hash, nextChange) 
-                            :. (mftKey, crlKey, mftDigest, crlDigest, entry)) <- rows ]
+        -- A partial run reads the buckets it needs when it needs them
+        buckets <- if taName `Set.member` partially
+            then pure []
             else do
                 rows <- query conn
                     [sql|
@@ -1228,12 +1218,48 @@ getCurrentBuckets (Tx conn) taNames withDetails = liftIO $
             "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
         pure (taName, BucketBase (fst <$> listToMaybe heads) (maybe 0 snd $ listToMaybe heads) (Map.fromList buckets) 
                         (Set.fromList [ Claimant ski certKey parentSki | (ski, certKey, parentSki) <- claimants ]))
-  where
-    nextChangeOf :: Int64 -> EarliestValidityChange
-    nextChangeOf = EarliestValidityChange . Instant
 
-    manifestOf mftKey crlKey mftDigest crlDigest = 
-        BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
+nextChangeOf :: Int64 -> EarliestValidityChange
+nextChangeOf = EarliestValidityChange . Instant
+
+manifestOf :: Maybe ObjectKey -> Maybe ObjectKey -> Maybe Hash -> Maybe Hash -> Maybe BucketManifest
+manifestOf mftKey crlKey mftDigest crlDigest =
+    BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
+
+-- | What a partial run reads of a bucket, the entry is decoded when it's used
+storedBucketColumns :: Query
+storedBucketColumns =
+    "SELECT ski, cert_key, parent_ski, content_hash, next_change, mft_key, crl_key, mft_digest, crl_digest, entry \
+    \FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL "
+
+storedBucketRow :: (SKI, ObjectKey, Maybe SKI, Hash, Int64)
+                :. (Maybe ObjectKey, Maybe ObjectKey, Maybe Hash, Maybe Hash, BS.ByteString)
+                -> (SKI, StoredBucket)
+storedBucketRow ((ski, certKey, parentSki, hash, nextChange) :. (mftKey, crlKey, mftDigest, crlDigest, entry)) =
+    (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange)
+            (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $ BucketDetails (deserialiseCompressed entry))
+
+-- | The current buckets of a TA with these keys (§3.4, step 1)
+getStoredBuckets :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI StoredBucket)
+getStoredBuckets (Tx conn) (TaName ta) skis = liftIO $
+    fmap (Map.fromList . concat) $ forM skis $ \ski ->
+        map storedBucketRow <$> query conn (storedBucketColumns <> "AND ski = ?") (ta, ski)
+
+-- | The current buckets of a TA under a CA
+getStoredChildren :: MonadIO m => Tx mode -> TaName -> SKI -> m (Map.Map SKI StoredBucket)
+getStoredChildren (Tx conn) (TaName ta) parent = liftIO $
+    Map.fromList . map storedBucketRow <$> query conn (storedBucketColumns <> "AND parent_ski = ?") (ta, parent)
+
+-- | The current bucket of the TA certificate of a TA
+getRootBucket :: MonadIO m => Tx mode -> TaName -> m (Maybe (SKI, StoredBucket))
+getRootBucket (Tx conn) (TaName ta) = liftIO $
+    listToMaybe . map storedBucketRow <$> query conn (storedBucketColumns <> "AND parent_ski IS NULL") (Only ta)
+
+-- | The current buckets of a TA that change by then (decision 6)
+getDueBuckets :: MonadIO m => Tx mode -> TaName -> Instant -> m (Set.Set SKI)
+getDueBuckets (Tx conn) (TaName ta) (Instant now) = liftIO $
+    Set.fromList . map fromOnly <$> query conn
+        "SELECT ski FROM ca_buckets WHERE valid_to IS NULL AND next_change <= ? AND ta_name = ?" (now, ta)
 
 -- | The keys whose CAs issued certificates with this SKI. A key without a 
 -- bucket is under one of them, if it's anywhere (§3.4, step 2).
@@ -1288,9 +1314,10 @@ prepareBucketWrites bases seen = Map.mapWithKey $ \taName (taBuckets, newClaiman
             in BucketWrites headVersion (changedOf produced) 
                     (filter (`Set.notMember` producedKeys) $ Map.keys buckets)
                     newClaimants newSeen
-        SomeBuckets validated gone -> 
-            BucketWrites headVersion (changedOf validated) 
-                (filter (`Map.member` buckets) $ Set.toList gone)
+        SomeBuckets validated gone storedHashes -> 
+            BucketWrites headVersion 
+                (filter (\b -> Map.lookup (b ^. #key . #ski) storedHashes /= Just (b ^. #contentHash)) validated) 
+                (Set.toList gone)
                 newClaimants newSeen
 
 -- | Write the buckets of a version, in the transaction that saves the version.

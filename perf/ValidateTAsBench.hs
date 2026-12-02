@@ -330,14 +330,14 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
         exitSuccess
 
     -- Every dirty CA with a bucket is validated again, or is gone
-    let missed = sum 
-            [ Set.size $ (keys `Set.intersection` Map.keysSet stored) 
-                            `Set.difference` (Set.fromList (map (^. #key . #ski) validated) <> gone)
-            | (ta, SomeCas keys) <- Map.toList scopes
-            , let stored = maybe mempty (^. #buckets) $ Map.lookup ta bases
-            , Just (SomeBuckets validated gone) <- [Map.lookup ta results >>= (^. #buckets)] ]
+    missed <- fmap sum $ forM (Map.toList scopes) $ \case
+        (ta, SomeCas keys) | Just (SomeBuckets validated gone _) <- Map.lookup ta results >>= (^. #buckets) -> do
+            stored <- DB.roTxT database $ \tx -> DB.getStoredBuckets tx ta $ Set.toList keys
+            pure $ Set.size $ Map.keysSet stored 
+                    `Set.difference` (Set.fromList (map (^. #key . #ski) validated) <> gone)
+        _ -> pure 0
     when (any (\case SomeCas _ -> True; _ -> False) scopes) $
-        printf "          dirty CAs that weren't validated: %d\n" missed
+        printf "          dirty CAs that weren't validated: %d\n" (missed :: Int)
 
     -- Saved as a version after the last one that saved them, so that rounds 
     -- of the same moment can be saved too
@@ -349,7 +349,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
     wall1 <- getMonotonicTimeNSec
     printf "          buckets=%d gone=%d written=%d replaced_or_deleted=%d refused=%s hashed_and_saved=%dms\n"
         (sum [ length (bucketsOf bs) | Just bs <- map (^. #buckets) (Map.elems results) ])
-        (sum [ Set.size gone | Just (SomeBuckets _ gone) <- map (^. #buckets) (Map.elems results) ])
+        (sum [ Set.size gone | Just (SomeBuckets _ gone _) <- map (^. #buckets) (Map.elems results) ])
         (saved ^. #written) (saved ^. #closed) (show $ saved ^. #refused)
         ((wall1 - wall0) `div` 1_000_000)
 

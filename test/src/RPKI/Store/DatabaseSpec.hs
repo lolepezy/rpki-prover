@@ -1648,15 +1648,21 @@ shouldWritePartialBuckets io = do
     void $ saveTestBuckets db (asVersion 100) ripe [testBucket ripe 1 1, testBucket ripe 2 1, testBucket ripe 3 1]
 
     bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
-    -- 1 isn't validated, 2 is and changes, 3 is gone and 4 was never there
+    HU.assertEqual "A partial run reads the buckets it needs when it needs them"
+        (Just mempty) ((^. #buckets) <$> Map.lookup ripe bases)
+    -- 1 is validated and the same, 2 is validated and changes, 3 is gone and
+    -- 4 was never there
     saved <- rwTx db $ \tx -> DB.saveBuckets tx (asVersion 200) $ DB.prepareBucketWrites bases mempty $
-                Map.singleton ripe (SomeBuckets [testBucket ripe 2 2] (Set.fromList [skiOf 3, skiOf 4]), 
+                Map.singleton ripe (SomeBuckets [testBucket ripe 1 1, testBucket ripe 2 2]
+                                                (Set.fromList [skiOf 3, skiOf 4])
+                                                (Map.fromList [ (skiOf 1, testBucket ripe 1 1 ^. #contentHash),
+                                                                (skiOf 2, testBucket ripe 2 1 ^. #contentHash) ]),
                                     Set.singleton claimant)
-    HU.assertEqual "Two written, two closed" (DB.SavedBuckets 1 2 []) saved
+    HU.assertEqual "One written, two closed" (DB.SavedBuckets 1 2 []) saved
 
-    current <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
-    let buckets = maybe mempty (^. #buckets) $ Map.lookup ripe current
+    buckets <- roTx db $ \tx -> DB.getStoredBuckets tx ripe $ map skiOf [1 .. 5]
     HU.assertEqual "1 and 2 are left" [skiOf 1, skiOf 2] (Map.keys buckets)
+    current <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
     HU.assertEqual "With their details"
         (Just $ testBucket ripe 2 2 ^. #entry)
         ((^. #entry) <$> ((^. #details) =<< Map.lookup (skiOf 2) buckets))
@@ -1665,11 +1671,19 @@ shouldWritePartialBuckets io = do
         ((^. #contentHash) <$> Map.lookup (skiOf 2) buckets)
     HU.assertEqual "And the claimants of the TA"
         (Just $ Set.singleton claimant) ((^. #claimants) <$> Map.lookup ripe current)
+    -- The next change of a test bucket is its number of ROAs
+    roTx db (\tx -> DB.getDueBuckets tx ripe (Instant 0)) >>= HU.assertEqual "None is due yet" mempty
+    roTx db (\tx -> DB.getDueBuckets tx ripe (Instant 1)) >>= 
+        HU.assertEqual "Then both are" (Set.fromList [skiOf 1, skiOf 2])
 
     withoutDetails <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] mempty
-    HU.assertEqual "Other TAs don't get the details" 
+    HU.assertEqual "A run of the whole TA reads all of them, without the details"
         [Nothing, Nothing] 
         (map (^. #details) $ Map.elems $ maybe mempty (^. #buckets) $ Map.lookup ripe withoutDetails)
+    children <- roTx db $ \tx -> DB.getStoredChildren tx ripe (skiOf 1)
+    HU.assertEqual "None is under another one" mempty children
+    root <- roTx db $ \tx -> DB.getRootBucket tx ripe
+    HU.assertEqual "Every one is a root, one of them is taken" True (fmap fst root `elem` map Just [skiOf 1, skiOf 2])
 
 
 -- | Decision 6: a run says how far the log is in the buckets of its TAs, and

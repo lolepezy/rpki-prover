@@ -200,7 +200,7 @@ validateMultipleTAs appContext@AppContext {..} worldVersion bucketBases scopes t
         pure results
 
     ranPartly r = case r ^. #buckets of
-        Just (SomeBuckets _ _) -> True
+        Just SomeBuckets {} -> True
         _                      -> False
     
     validateThem allTas = do
@@ -208,13 +208,22 @@ validateMultipleTAs appContext@AppContext {..} worldVersion bucketBases scopes t
             let taName = getTaName tal
                 scope  = Map.findWithDefault WholeTa taName scopes
                 base   = Map.lookup taName bucketBases
-                stored = maybe mempty (^. #buckets) base
+            -- §3.4, step 1: a partial run reads the buckets it needs
+            stored <- case scope of
+                WholeTa   -> pure $ storedFromMap $ maybe mempty (^. #buckets) base
+                SomeCas _ -> storedFromDb
+                    (\k -> Map.lookup k <$> roTxT database (\tx -> DB.getStoredBuckets tx taName [k]))
+                    (\k -> roTxT database $ \tx -> DB.getStoredChildren tx taName k)
+                    (roTxT database $ \tx -> DB.getRootBucket tx taName)
+                    (roTxT database $ \tx -> 
+                        maybe mempty (Map.map (.contentHash) . (^. #buckets)) . Map.lookup taName 
+                            <$> DB.getCurrentBuckets tx [taName] mempty)
             topDownContext <- (& #storedBuckets .~ stored) <$> newTopDownContext taName allTas
             task <- submitTask (allTas ^. #workPool) $ do
                 (r@TopDownResult{ payloads = Payloads {..}}, elapsed) <- timedMS $
                         validateTA appContext tal scope (maybe mempty (^. #claimants) base) topDownContext
                 case r ^. #buckets of 
-                    Just (SomeBuckets validated gone) -> 
+                    Just (SomeBuckets validated gone _) ->
                         logInfo logger $ [i|Validated #{length validated} CA(s) of TA '#{taName}', |] <> 
                                          [i|#{Set.size gone} gone, took #{elapsed}ms|]
                     _ -> 
@@ -287,6 +296,24 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
                     & #buckets ?~ AllBuckets []
 
         Right RunOutcome {..} -> do
+            -- What the buckets the run validated were, so that the unchanged
+            -- ones aren't written
+            let stored = topDownContext ^. #storedBuckets
+            taBuckets <- case gone of 
+                Just g  -> do 
+                    storedHashes <- fmap (Map.fromList . catMaybes) $ forM produced $ \b -> do
+                        let ski = b ^. #key . #ski
+                        fmap ((ski, ) . (.contentHash)) <$> stored.lookupBucket ski
+                    pure $ SomeBuckets produced g storedHashes
+                Nothing 
+                    | stored.complete -> pure $ AllBuckets produced
+                    | otherwise       -> do
+                        -- A partial run that went through the whole TA: what it 
+                        -- didn't produce is gone
+                        hashes <- stored.allHashes
+                        pure $ SomeBuckets produced 
+                                (Map.keysSet hashes `Set.difference` Set.fromList (map (^. #key . #ski) produced))
+                                hashes
             -- R6: the TA is what is of the TA and what is in its buckets. The
             -- readers of a version and the main process put them together 
             -- (§3.6), here are only what isn't in a bucket, and the payloads
@@ -304,7 +331,7 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
                     -- valid, that's as much of a change as an object that expires
                     earliestValidityChange = earliestNotValidAfter <> becomingValid (taValidations ^. typed),
                     pendingCas             = Sum $ outside ^. #pendingCas,
-                    buckets                = Just $ maybe (AllBuckets produced) (SomeBuckets produced) gone,
+                    buckets                = Just taBuckets,
                     ..
                 }
 
@@ -358,51 +385,60 @@ validateRounds appContext topDownContext repos taCert scope storedClaimants = do
         WholeTa       -> RanWhole <$ validateFromTACert appContext topDownContext repos taCert
         SomeCas dirty -> validatePartially appContext topDownContext repos taCert dirty
     produced <- liftIO $ readIORef $ topDownContext ^. #buckets
-    rounds (afterRound stored first produced) (byKey produced) (first == RanWhole) maxFollowUps
+    (current, gone) <- liftIO $ nextView stored first produced
+    rounds current (byKey produced) gone (first == RanWhole) maxFollowUps
   where
     stored = topDownContext ^. #storedBuckets
     maxFollowUps = 3 :: Int
 
     byKey bs = Map.fromList [ (b ^. #key . #ski, b) | b <- bs ]
 
-    -- The buckets of the TA after a round, from the ones before it
-    afterRound before kind produced = 
+    -- The buckets of the TA after a round, and the ones it found gone
+    nextView before kind produced =
         case kind of 
-            RanWhole       -> asStored
-            RanPartly kept -> asStored <> before `Map.withoutKeys` 
-                                goneBuckets before (Map.keysSet asStored) kept
+            RanWhole       -> pure (storedFromMap asStored, mempty)
+            RanPartly kept -> do
+                gone <- goneBucketsM (fmap Map.keys . before.childrenOf) (Map.keysSet asStored) kept
+                pure (afterRound asStored gone before, gone)
       where
         asStored = Map.map storedBucket $ byKey produced
 
-    rounds current producedAll whole n = do
+    rounds current producedAll goneAll whole n = do
         found <- liftIO $ readTVarIO $ topDownContext ^. #claimants
         let -- The CAs validated in the run have told about theirs again
             claimants = found <> Set.filter (\c -> c.parentSki `Map.notMember` producedAll) storedClaimants
-            -- A claimant is waiting for its key while the CA it's under is there
-            waiting = Set.fromList [ c.parentSki | c <- Set.toList claimants,
-                                                    c.ski `Map.notMember` current,
-                                                    c.parentSki `Map.member` current ]
+        -- A claimant is waiting for its key while the CA it's under is there
+        waiting <- fmap (Set.fromList . catMaybes) $ liftIO $ forM (Set.toList claimants) $ \c -> do
+            key    <- current.lookupBucket c.ski
+            parent <- current.lookupBucket c.parentSki
+            pure $ if isNothing key && isJust parent then Just c.parentSki else Nothing
         if Set.null waiting || n <= 0
-            then pure RunOutcome {
-                    produced  = Map.elems $ producedAll `Map.restrictKeys` Map.keysSet current,
-                    gone      = if whole 
-                                    then Nothing 
-                                    else Just $ Map.keysSet stored `Set.difference` Map.keysSet current,
-                    claimants = Set.filter (stillWaiting current) claimants
-                }
+            then do
+                stillWaiting <- liftIO $ filterM (waitingIn current) $ Set.toList claimants
+                pure RunOutcome {
+                        produced  = Map.elems producedAll,
+                        gone      = if whole then Nothing else Just goneAll,
+                        claimants = Set.fromList stillWaiting
+                    }
             else do
                 roundContext <- newRound $ topDownContext & #storedBuckets .~ current
                 kind <- validatePartially appContext roundContext repos taCert waiting
                 produced <- liftIO $ readIORef $ roundContext ^. #buckets
-                rounds (afterRound current kind produced)
-                       (byKey produced <> if kind == RanWhole then mempty else producedAll)
-                       (whole || kind == RanWhole)
-                       (n - 1)
+                (current', gone) <- liftIO $ nextView current kind produced
+                let producedRound = byKey produced
+                case kind of
+                    RanWhole -> rounds current' producedRound mempty True (n - 1)
+                    RanPartly _ ->
+                        rounds current'
+                            (producedRound <> producedAll `Map.withoutKeys` gone)
+                            (goneAll `Set.difference` Map.keysSet producedRound <> gone)
+                            whole (n - 1)
 
     -- Under a CA that's there, for a key that another certificate has
-    stillWaiting current c = 
-        c.parentSki `Map.member` current && 
-            maybe False (\b -> b.certKey /= c.certKey) (Map.lookup c.ski current)
+    waitingIn current c = do
+        parent <- current.lookupBucket c.parentSki
+        key    <- current.lookupBucket c.ski
+        pure $ isJust parent && maybe False (\b -> b.certKey /= c.certKey) key
 
 -- | A bucket as the next round of a run reads it
 storedBucket :: CaBucket -> StoredBucket
@@ -437,17 +473,18 @@ validatePartially
     topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, storedBuckets = stored }
     initialRepos taCert dirtyKeys = do
     taCertKey <- roTxT database $ \tx -> DB.getKeyByHash tx (getHash taCert)
-    case rootBucket stored of
+    liftIO stored.rootOf >>= \case
         Just (rootSki, root) 
             | Just root.certKey == taCertKey 
-            , all (isJust . (.details)) stored -> do
-                issuers <- roTxT database $ \tx -> 
-                    fmap Map.fromList $ forM unknownKeys $ \k -> (k, ) <$> DB.issuersOfSki tx k
-                attempt rootSki $ resolveDirty stored issuers dirtyKeys
+            , isJust root.details -> do
+                resolved <- resolveDirtyM hasBucket issuersOf dirtyKeys
+                attempt rootSki resolved
         _ -> 
             whole
   where
-    unknownKeys = filter (`Map.notMember` stored) $ Set.toList dirtyKeys
+    hasBucket k = isJust <$> liftIO (stored.lookupBucket k)
+    issuersOf k = roTxT database $ \tx -> DB.issuersOfSki tx k
+    parentOf    = liftIO . parentOfStored stored
 
     taContext = topDownContext & #allTas . #publicationPoints 
                     .~ taPublicationPoints config initialRepos publicationPoints
@@ -457,8 +494,9 @@ validatePartially
     attempt rootSki dirty = do
         kept    <- liftIO $ newTVarIO mempty
         visited <- liftIO $ newTVarIO mempty
-        let run = taContext & #partial ?~ PartialRun (withAncestors stored dirty) kept visited
-        let roots = withoutDirtyAncestors stored dirty
+        dirtyPaths <- withAncestorsM parentOf dirty
+        roots      <- withoutDirtyAncestorsM parentOf dirty
+        let run = taContext & #partial ?~ PartialRun dirtyPaths kept visited
         results <- fromTryM
                 (\e -> InternalE $ InternalError [i|Top-down validation failed with an exception: #{fmtEx e}|])
                 (forInPool workPool 1 (const True) (Set.toList roots) $ \ski -> (ski, ) <$> resume run ski)
@@ -475,14 +513,13 @@ validatePartially
                     whole
               | otherwise -> do
                     restartRun run
-                    attempt rootSki $ dirty <> Set.fromList (mapMaybe parentOf $ Set.toList unclaimed)
-
-    parentOf ski = (.parentSki) =<< Map.lookup ski stored
+                    parents <- catMaybes <$> mapM parentOf (Set.toList unclaimed)
+                    attempt rootSki $ dirty <> Set.fromList parents
 
     -- What the CA was validated with, the bucket of its parent only tells
     -- which key the parent has
     resume run ski = 
-        case Map.lookup ski stored of
+        liftIO (stored.lookupBucket ski) >>= \case
             Just StoredBucket { details = Just details } -> do
                 let entry = details.entry
                 parentBucket <- liftIO newBucketBuilder
@@ -727,9 +764,13 @@ validateCaNoFetch
     -- Allow validating manifest only once per KI
     validateChildrenOf ski certKey = do
         let aki = toAKI ski
+        -- Decision 1 (§3.3): a key with a bucket stays with the certificate
+        -- that claimed it, in every run, so that full and partial runs agree
+        owner <- liftIO $ storedBuckets.lookupBucket ski
+        let ownedByAnother = maybe False (\stored -> Just stored.certKey /= certKey) owner
         join $ liftIO $ atomically $ do
             visited <- readTVar visitedAkis
-            if aki `Set.member` visited || ownedByAnother ski certKey
+            if aki `Set.member` visited || ownedByAnother
                 then do
                     -- §3.3: it gets a turn when the key is free
                     for_ ((,) <$> certKey <*> parentSki) $ \(key, parent) ->
@@ -745,11 +786,6 @@ validateCaNoFetch
                         -- bucket of its parent.
                         for_ certKey $ claimBucket topDownContext ski
                         validateManifests appContext topDownContext ca aki
-
-    -- Decision 1 (§3.3): a key with a bucket stays with the certificate that 
-    -- claimed it, in every run, so that full and partial runs agree
-    ownedByAnother ski certKey = 
-        maybe False (\stored -> Just stored.certKey /= certKey) (Map.lookup ski storedBuckets)
 
 
 -- Validate the manifest of the CA with its children, the way `planManifests` says.

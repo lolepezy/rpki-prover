@@ -822,18 +822,17 @@ shouldFindChangedKeys = do
     let ski n = SKI $ mkKI $ BS.replicate 20 n
         aki n = AKI $ mkKI $ BS.replicate 20 n
         keys  = Set.fromList . map ski
-        now   = Instant 1000
         manifest = BucketManifest (objectKey 1) (objectKey 2) (testHash "mft") (testHash "crl")
         bucket nextChange = StoredBucket (objectKey 3) Nothing (Hash mempty) 
                                 (EarliestValidityChange $ Instant nextChange) (Just manifest) Nothing
         stored = Map.fromList [ (ski 1, bucket 2000), (ski 2, bucket 2000), (ski 3, bucket 500) ]
     HU.assertEqual "Re-issued manifests and CRLs change nothing"
-        (keys [3]) 
-        (changedKeys now stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "mft"),
+        mempty
+        (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "mft"),
                                   ObjectChange (aki 1) (CrlDigest $ testHash "crl") ])
     HU.assertEqual "Other ones do, and so does anything else"
-        (keys [1, 2, 3, 4]) 
-        (changedKeys now stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "new"),
+        (keys [1, 2, 4])
+        (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "new"),
                                   ObjectChange (aki 2) (CrlDigest $ testHash "new"),
                                   ObjectChange (aki 4) AnyChange ])
 
@@ -1003,7 +1002,7 @@ shouldGiveKeyToClaimant partially =
         repos <- either (HU.assertFailure . show) pure $ 
                     getPublicationPointsFromWellStructuredCert $ taCert ^. #payload
         (r, _) <- runValidatorIO (newScopes "test") $
-                    validateRounds appContext (topDownContext & #storedBuckets .~ replaced) repos taCert scope mempty
+                    validateRounds appContext (topDownContext & #storedBuckets .~ storedFromMap replaced) repos taCert scope mempty
 
         full <- fullRun appContext tree fixtureTime
         let byKey = Map.fromList . map (\b -> (b ^. #key . #ski, b))
@@ -1034,8 +1033,14 @@ fullRunOfTree appContext tree = do
     let version = nextWorldVersion ((^. #headVersion) =<< Map.lookup ta bases) fixtureTime
     void $ DB.rwTx db $ \tx -> DB.saveBuckets tx version $ 
                 DB.prepareBucketWrites bases mempty $ Map.singleton ta (AllBuckets buckets, mempty)
-    current <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] (Set.singleton ta)
-    pure $ maybe mempty (^. #buckets) $ Map.lookup ta current
+    -- All of them, the way a partial run reads them
+    DB.roTx db $ \tx -> do 
+        let under parent = do 
+                children <- DB.getStoredChildren tx ta parent
+                (children <>) . mconcat <$> mapM under (Map.keys children)
+        DB.getRootBucket tx ta >>= \case
+            Nothing          -> pure mempty
+            Just (ski, root) -> Map.insert ski root <$> under ski
 
 -- | A partial run of the tree with these buckets stored
 partialRunOfTree :: AppContext -> BucketTree -> Instant -> Map.Map SKI StoredBucket -> Set.Set SKI
@@ -1048,7 +1053,7 @@ partialRunOfTree appContext BucketTree {..} now stored dirty = do
     repos <- either (HU.assertFailure . show) pure $ 
                 getPublicationPointsFromWellStructuredCert $ taCert ^. #payload
     (r, vs) <- runValidatorIO (newScopes "test") $
-                validatePartially appContext (topDownContext & #storedBuckets .~ stored) repos taCert dirty
+                validatePartially appContext (topDownContext & #storedBuckets .~ storedFromMap stored) repos taCert dirty
     buckets <- readIORef $ topDownContext ^. #buckets
     pure (r, buckets, vs)
 

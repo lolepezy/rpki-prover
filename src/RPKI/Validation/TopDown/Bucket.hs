@@ -13,6 +13,7 @@ import           Control.Lens
 import           GHC.Generics
 
 import           Data.IORef
+import           Data.Map.Strict                  (Map)
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Monoid                      (Sum (..))
@@ -136,14 +137,15 @@ bucketSummary pps nextChange metrics = BucketSummary {
 data TaBuckets 
     -- | All of them: a stored bucket that isn't here is gone
     = AllBuckets [CaBucket]
-    -- | A partial run (§3.4): the buckets it validated, and the ones that are gone
-    | SomeBuckets [CaBucket] (Set SKI)
+    -- | A partial run (§3.4): the buckets it validated, the ones that are gone,
+    -- and what the validated ones had before, so that the same ones aren't written
+    | SomeBuckets [CaBucket] (Set SKI) (Map SKI Hash)
     deriving stock (Show, Eq, Ord, Generic)
 
 bucketsOf :: TaBuckets -> [CaBucket]
 bucketsOf = \case 
     AllBuckets bs    -> bs
-    SomeBuckets bs _ -> bs
+    SomeBuckets bs _ _ -> bs
 
 -- | A certificate that didn't get its key because another one has it (§3.3).
 -- It gets a turn when the bucket of that one is gone.

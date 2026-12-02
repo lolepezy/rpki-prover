@@ -48,6 +48,7 @@ import           RPKI.Time
 import           RPKI.Util
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown.Bucket
+import           RPKI.Validation.TopDown.Partial
 import           RPKI.Validation.TopDown.Shortcuts
 
 
@@ -65,8 +66,8 @@ data TopDownContext = TopDownContext {
         bucket                  :: BucketBuilder,
         -- | The buckets of the TA, as its CAs finish
         buckets                 :: IORef [CaBucket],
-        -- | The current buckets of the TA, as the run read them at its start
-        storedBuckets           :: Map SKI StoredBucket,
+        -- | The current buckets of the TA as the run reads them
+        storedBuckets           :: StoredBuckets,
         -- | The SKI of the CA this one is validated from, see `withCaBucket`
         parentSki               :: Maybe SKI,
         -- | Certificates that didn't get their key because another one has it
@@ -160,7 +161,7 @@ newTopDownContext taName allTas =
             let verifiedResources = Nothing
                 currentPathDepth = 0
                 overclaimingHappened = False       
-                storedBuckets = mempty
+                storedBuckets = storedFromMap mempty
                 partial = Nothing
                 parentSki = Nothing
             interruptedByLimit      <- newTVar CanProceed                 
@@ -362,10 +363,9 @@ withCaBucket topDownContext viaShortcut validate = do
 keepUnchangedChild :: MonadIO m => TopDownContext -> CaShortcut -> Scopes -> m Bool
 keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
     case partial of
-        Just PartialRun {..}
-            | Just stored <- Map.lookup ski storedBuckets
-            , ski `Set.notMember` dirty
-            , stored.certKey == caShortcut.key
+        Just PartialRun {..} | ski `Set.notMember` dirty -> storedBuckets.lookupBucket ski >>= \case
+          Just stored
+            | stored.certKey == caShortcut.key
             , Just details <- stored.details -> do
                 parentSki <- fmap (\(T2 s _) -> s) <$> readIORef (bucket ^. #claim)
                 if details.entry /= entered parentSki
@@ -378,6 +378,7 @@ keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
                                 writeTVar visitedAkis $! Set.insert aki visited
                                 modifyTVar' kept $ Set.insert ski
                                 pure True
+          _ -> pure False
         _ -> pure False
   where
     ski = caShortcut.ski
