@@ -103,8 +103,8 @@ data ValidationError =  SPKIMismatch SPKI SPKI |
                         CRLHashPointsToAnotherObject Hash |
                         CRL_AKI_DifferentFromCertSKI SKI AKI |
                         NextUpdateTimeNotSet |                        
-                        NextUpdateTimeIsInThePast   { nextUpdateTime :: Instant, now :: Instant } |
-                        ThisUpdateTimeIsInTheFuture { thisUpdateTime :: Instant, now :: Instant } |
+                        NextUpdateTimeIsInThePast   { nextUpdateTime :: Instant } |
+                        ThisUpdateTimeIsInTheFuture { thisUpdateTime :: Instant } |
                         NextUpdateTimeBeforeThisUpdateTime  { nextUpdateTime :: Instant, thisUpdateTime :: Instant } |
                         RevokedResourceCertificate |
                         ObjectValidityIsInTheFuture { before :: Instant, after :: Instant } |

@@ -682,7 +682,7 @@ validateManifests
         for_ premature $ \m ->
             getSignedMft appContext topDownContext fullCa m >>= \case
                 Just (SignedMft mft) -> reportMftFallback appContext
-                    (ValidationE $ ThisUpdateTimeIsInTheFuture m.thisTime (unNow now)) mft
+                    (ValidationE $ ThisUpdateTimeIsInTheFuture m.thisTime) mft
                 _ -> pure ()
 
     -- The errors of the manifests that were tried and fallen back from

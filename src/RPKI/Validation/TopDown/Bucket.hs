@@ -246,7 +246,7 @@ becomingValid (Validations issues) =
   where
     validFrom = \case
         ObjectValidityIsInTheFuture notBefore _  -> EarliestValidityChange notBefore
-        ThisUpdateTimeIsInTheFuture thisUpdate _ -> EarliestValidityChange thisUpdate
+        ThisUpdateTimeIsInTheFuture thisUpdate   -> EarliestValidityChange thisUpdate
         _                                        -> mempty
 
 -- | A bucket is written again only when this hash changes (§3.5). The time it

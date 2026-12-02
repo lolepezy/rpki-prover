@@ -313,12 +313,12 @@ shouldFindWhenObjectsBecomeValid = do
         now = atHour 100
         issuesOf = Validations . Map.fromList
         manifest = (newScope "manifest", Set.fromList [
-                        VWarn $ VWarning $ ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 103) now ])
+                        VWarn $ VWarning $ ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 103) ])
         roa      = (newScope "roa", Set.fromList [
                         VErr $ ValidationE $ ObjectValidityIsInTheFuture (atHour 102) (atHour 200) ])
         aspa     = (newScope "aspa", Set.fromList [
                         VErr $ ValidationE $ ObjectIsExpired (atHour 1) (atHour 50) ])
-        futureMft = ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 101) now
+        futureMft = ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 101)
         -- How a manifest from the future is reported when there's an older one to use
         fallback = (newScope "fallback", Set.fromList [
                         VWarn $ VWarning $ ValidationE $ MftFallback futureMft (Serial 7) ])
