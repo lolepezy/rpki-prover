@@ -661,8 +661,14 @@ schemaDDL =
     , "CREATE INDEX        IF NOT EXISTS ca_buckets_due     ON ca_buckets(next_change)         WHERE valid_to IS NULL"
     , "CREATE INDEX        IF NOT EXISTS ca_buckets_from    ON ca_buckets(valid_from)"
     , "CREATE INDEX        IF NOT EXISTS ca_buckets_to      ON ca_buckets(valid_to)            WHERE valid_to IS NOT NULL"
+      -- The buckets of a version that have a payload type, issues or metrics.
+      -- Few buckets have most of them, without these the readers of a version 
+      -- go through all the buckets.
+    ] <> [ "CREATE INDEX IF NOT EXISTS ca_buckets_" <> column <> " ON ca_buckets(valid_from, valid_to) WHERE " 
+                <> column <> " IS NOT NULL"
+         | column <- ["roas", "aspas", "spls", "bgps", "gbrs", "state", "metrics"] ] <> [
       -- Certificates that lost the claim of their key to the bucket's owner
-    , [sql|
+      [sql|
         CREATE TABLE IF NOT EXISTS ca_claimants (
             ta_name    TEXT    NOT NULL,
             ski        BLOB    NOT NULL,

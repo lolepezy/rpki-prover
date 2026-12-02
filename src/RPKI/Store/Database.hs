@@ -1111,14 +1111,18 @@ getSpls :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set SplN))
 getSpls (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "spls" Nothing version
 
 -- | A payload column of the buckets of a version, of the active TAs or of one of them
+-- 
+-- The partial index of the column has the buckets that have it: without 
+-- statistics the planner would rather go through the primary key by TA, so 
+-- it's named.
 bucketPayloadsAt :: AsStorable a => SQLite.CachedConn -> Text -> Maybe TaName -> WorldVersion -> IO [(TaName, a)]
 bucketPayloadsAt conn column taName version = do
     rows <- queryNamed conn
         (fromString $ Text.unpack $ Text.unlines $
-            [ "SELECT b.ta_name, b." <> column <> " FROM ca_buckets b"
-            , "JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1"
+            [ "SELECT b.ta_name, b." <> column <> " FROM ca_buckets b INDEXED BY ca_buckets_" <> column
             , "WHERE b.valid_from <= :version AND (b.valid_to IS NULL OR b.valid_to > :version)"
             , "  AND b." <> column <> " IS NOT NULL"
+            , "  AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)"
             ] <> [ "  AND b.ta_name = :ta_name" | Just _ <- [taName] ])
         ([":version" := version] <> [ ":ta_name" := unTaName t | Just t <- [taName] ])
     pure [ (TaName ta, deserialiseCompressed bs) | (ta, bs) <- rows ]
