@@ -383,6 +383,7 @@ test-suite rpki-prover-test
       -O2
   build-depends:
       rpki-prover
+    , ghc-heap
     , wreq
 
 benchmark unique-vrp-count-bench

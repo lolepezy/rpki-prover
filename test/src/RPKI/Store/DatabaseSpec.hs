@@ -23,6 +23,8 @@ import           Data.Int                          (Int64)
 import           Data.Ord                          (Down(..))
 import           Data.Hourglass                    (Seconds(..))
 import           Data.IORef
+import qualified GHC.Exts.Heap                     as Heap
+import           System.Mem                        (performMajorGC)
 
 import           Database.SQLite.Simple            (Only(..))
 
@@ -47,7 +49,7 @@ import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
                                                    bucketContentHash)
-import           RPKI.BucketIndex                 (applyBucketChanges, loadBucketIndex)
+import           RPKI.BucketIndex                 (BucketIndex, applyBucketChanges, loadBucketIndex)
 import           RPKI.Workflow                    (catchUpBucketIndex)
 import qualified Data.Map.Monoidal.Strict          as MonoidalMap
 import           Data.Tuple.Strict
@@ -1588,6 +1590,7 @@ shouldCatchUpBucketIndex io = do
     void $ saveTestBuckets db v1 apnic [apnic1]
     atV1 <- changesSince Nothing
     let index1 = loadBucketIndex (atV1 ^. #upTo) (rows atV1)
+    unevaluatedSlices index1 >>= HU.assertEqual "Every slice of a loaded index is evaluated" 0
 
     -- v2 changes a bucket, v3 deletes one and adds one; the index skips v2
     [ripe1', ripe3] <- sequence [bucketOf ripe 1, bucketOf ripe 3]
@@ -1595,6 +1598,7 @@ shouldCatchUpBucketIndex io = do
     void $ saveTestBuckets db v3 ripe [ripe1', ripe3]
     sinceV1 <- changesSince (Just v1)
     let (index3, changedTas) = applyBucketChanges (sinceV1 ^. #upTo) (rows sinceV1) (sinceV1 ^. #deleted) (sinceV1 ^. #replaced) index1
+    unevaluatedSlices index3 >>= HU.assertEqual "And of one brought up to date" 0
 
     current <- changesSince Nothing
     HU.assertEqual "The same as loading the current buckets" 
@@ -1605,6 +1609,18 @@ shouldCatchUpBucketIndex io = do
     HU.assertEqual "Only ripe changed" (Set.singleton ripe) changedTas
     HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
 
+-- | The slices of an index that are still to be computed. One of them keeps
+-- the bucket it's to be computed from, with the bucket's VRPs.
+unevaluatedSlices :: BucketIndex -> IO Int
+unevaluatedSlices index = do
+    void $ evaluate index
+    -- Until a GC, an evaluated value can be behind an indirection
+    performMajorGC
+    fmap (length . filter not) $
+        forM (concatMap Map.elems $ Map.elems $ index ^. #buckets) $ \slice ->
+            Heap.getClosureData slice <&> \case
+                Heap.ConstrClosure {} -> True
+                _                     -> False
 
 -- | C2: what was deleted after a pruned version may be gone, so an index that
 -- old reads all the current buckets again.

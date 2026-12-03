@@ -211,14 +211,20 @@ assembleTa bs = (taBucket, Map.fromDistinctAscList slices)
             nextChange = foldMap ((.nextChange) . snd) elems
         }
 
+    -- A slice is evaluated before it goes into the map. The strict
+    -- fromDistinctAscList of containers 0.7 forces only every other value,
+    -- and a slice that isn't evaluated keeps its bucket, with the VRPs the
+    -- bucket had: a copy of them, or a view of all the VRPs the TA had before.
     slices = zipWith3
-        (\(ski, b) o4 o6 -> (ski, BucketSlice {
-                offset4 = o4, count4 = VU.length $ b ^. #vrps . #packed4,
-                offset6 = o6, count6 = VU.length $ b ^. #vrps . #packed6,
-                aspas      = b ^. #aspas,
-                bgpSec     = b ^. #bgpSec,
-                nextChange = b ^. #nextChange
-            }))
+        (\(ski, b) o4 o6 ->
+            let !slice = BucketSlice {
+                    offset4 = o4, count4 = VU.length $ b ^. #vrps . #packed4,
+                    offset6 = o6, count6 = VU.length $ b ^. #vrps . #packed6,
+                    aspas      = b ^. #aspas,
+                    bgpSec     = b ^. #bgpSec,
+                    nextChange = b ^. #nextChange
+                }
+            in (ski, slice))
         elems (offsets (.packed4)) (offsets (.packed6))
 
     offsets :: VU.Unbox a => (Vrps -> VU.Vector a) -> [Int]
