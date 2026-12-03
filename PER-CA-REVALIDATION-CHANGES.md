@@ -860,3 +860,38 @@ B3 again over the same base (rebuilt at version 76), the same runs and flags as 
 - History note: the commits from `874eb26a` on were rewritten before pushing, to undo
   trailing whitespace an edit helper had stripped from untouched lines. The content
   is the same; the old history is on branch `per-ca-validation-ws-backup`.
+
+## The HTTP API with buckets
+
+Commits `f69b7df7..bbb3b58a`. Payloads, issues and metrics of a version are read from
+its buckets since Phase 2 and the fixed-cost work, which made the endpoints that read
+the database slower. Measured with three instances on copies of the same cache, the
+same flags and `+RTS -M3g`: the long-running master, a fresh master and the branch;
+medians of 7 requests (`apitime-*.txt` in `~/tmp/rpki/per-ca-validation/api`).
+
+| Endpoint | master | branch before | branch after |
+|---|---|---|---|
+| `vrps.csv` (latest, memory) | 197 ms | 267 ms | 257 ms |
+| `vrps.csv?version=` current | 816 ms | 1022 ms | 247 ms |
+| `vrps.csvext` | 5.1 s | 5.5 s | 2.95 s |
+| `aspa` | 11 ms | 69 ms | 19 ms |
+| `bgpsec`, `spls`, `gbrs` | 3 ms | 55 ms | 0 ms |
+| `validations` | 22 ms | 62 ms | 9 ms |
+| `metrics` | 1 ms | 181 ms | 1 ms |
+| UI `/` (gzipped) | 87 ms | 294 ms | <1 ms |
+
+- **Partial indexes** (`f69b7df7`): every reader of a version went through all bucket
+  rows, history included; one index per payload column, issues and metrics, named in
+  the query.
+- **`vrps.csvext`** (`01f13f3a`): one query per ROA for its locations (~435k) became
+  batches that keep the location `pickLocation` picks, and each ROA's URI and TA are
+  encoded once. Same rows as master.
+- **The main page** (`382ac248`) is rendered once a version is published, by a thread
+  next to the HTTP server, and kept gzipped. What it shows of the repositories and
+  the system is as of the version.
+- **The current version from memory** (`bbb3b58a`): `/api/metrics` from what the page
+  was rendered with, and `?version=` of the current version as without a version.
+- **Left:** the in-memory VRP endpoints are ~60 ms slower because GC copies twice the
+  live heap (103 MB against master's 55 MB), more than the bucket index should need;
+  and reading the VRPs of an older version reads ~49k bucket rows instead of 5 per-TA
+  ones (~1 s).
