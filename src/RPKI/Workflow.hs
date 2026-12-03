@@ -64,7 +64,7 @@ import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
 import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..), ValidationRequest (..))
-import           RPKI.Validation.TopDown.Partial (changedKeys)
+import           RPKI.Validation.TopDown.Partial (changedKeys, unaskedChanges)
 import           RPKI.Store.Types                (ObjectChange (..))
 
 import           RPKI.AppContext
@@ -443,6 +443,11 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
                     adjustFetchers appContext 
                         (fmap (^. #discoveredRepositories) $ discovered `Map.withoutKeys` overLimits) workflowShared
+
+                    -- The safety net (Phase 4)
+                    for_ (Map.toList discovered) $ \(ta, r) -> 
+                        for_ (r ^. #unaskedBuckets) $ 
+                            updateUnaskedBuckets (workflowShared ^. #prometheusMetrics) ta
                     -- What this validation found replaces what the previous ones did
                     let validatedAt = versionToInstant worldVersion
                         dueAfter r  = dueAfterValidation revalidationInterval validatedAt 
@@ -676,7 +681,11 @@ data RunBase = RunBase {
         scopes :: Map TaName RevalidationScope,
         -- | How far the change log is in the buckets of the TAs after the run.
         -- A run asked for some CAs leaves it where it was.
-        seen   :: Map TaName Int64
+        seen   :: Map TaName Int64,
+        -- | The CAs of a TA that changed since its buckets were saved and the
+        -- due ones, what a partial run is asked for. A run of the whole TA 
+        -- has them for the safety net (Phase 4).
+        asked  :: Map TaName (Set.Set SKI)
     }
     deriving stock (Generic)
 
@@ -689,27 +698,24 @@ readRunBase AppContext {..} now taNames requests =
     DB.roTxT database $ \tx -> do
         logHead <- DB.getChangeLogHead tx
         heads   <- DB.getCurrentBuckets tx taNames $ Set.fromList taNames
-        let fromLog = Map.filterWithKey (\ta b -> 
-                            requestOf ta == ValidateChanged
-                            && isJust (b ^. #headVersion)
+        let fromLog = Map.filterWithKey (\_ b -> 
+                            isJust (b ^. #headVersion)
                             && logHead - b ^. #seenSeq <= maxLoggedChanges) heads
         changes <- if Map.null fromLog 
                     then pure []
                     else DB.getObjectChanges tx (minimum $ map (^. #seenSeq) $ Map.elems fromLog) logHead
-        scopes <- fmap Map.fromList $ forM taNames $ \ta -> (ta, ) <$> 
-            case requestOf ta of
-                ValidateWhole     -> pure WholeTa
-                ValidateSome keys -> pure $ SomeCas keys
-                ValidateChanged   -> case Map.lookup ta fromLog of
-                    Nothing -> pure WholeTa
-                    Just b  -> do 
-                        -- What changed and the buckets of their CAs, and the
-                        -- buckets that are due
-                        let taChanges = [ c | (s, c) <- changes, s > b ^. #seenSeq ]
-                        stored <- DB.getStoredBuckets tx ta $ Set.toList $ Set.fromList 
-                                    [ SKI ki | ObjectChange (AKI ki) _ <- taChanges ]
-                        due    <- DB.getDueBuckets tx ta now
-                        pure $ SomeCas $ changedKeys stored taChanges <> due
+        -- What changed and the buckets of their CAs, and the buckets that are due
+        asked <- fmap Map.fromList $ forM (Map.toList fromLog) $ \(ta, b) -> do
+            let taChanges = [ c | (s, c) <- changes, s > b ^. #seenSeq ]
+            stored <- DB.getStoredBuckets tx ta $ Set.toList $ Set.fromList 
+                        [ SKI ki | ObjectChange (AKI ki) _ <- taChanges ]
+            due    <- DB.getDueBuckets tx ta now
+            pure (ta, changedKeys stored taChanges <> due)
+        let scopes = Map.fromList [ (ta, scope) | ta <- taNames, 
+                        let scope = case requestOf ta of
+                                ValidateWhole     -> WholeTa
+                                ValidateSome keys -> SomeCas keys
+                                ValidateChanged   -> maybe WholeTa SomeCas $ Map.lookup ta asked ]
         -- A partial run reads the buckets it needs when it needs them
         bases <- DB.getCurrentBuckets tx taNames $ Map.keysSet $ Map.filter (/= WholeTa) scopes
         pure RunBase {
@@ -718,7 +724,8 @@ readRunBase AppContext {..} now taNames requests =
                 seen   = Map.fromList [ (ta, logHead) | ta <- taNames, 
                                         case requestOf ta of 
                                             ValidateSome _ -> False
-                                            _              -> True ]
+                                            _              -> True ],
+                asked  = asked
             }
   where
     requestOf ta = Map.findWithDefault ValidateWhole ta requests
@@ -746,6 +753,22 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
                         Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
         void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
         pure writes
+
+    -- The safety net (Phase 4): what a run of the whole TA changed that a 
+    -- partial run, asked for the same changes, wouldn't have reached
+    let unasked = Map.fromList 
+            [ (ta, unaskedChanges (base ^. #buckets) dirty 
+                        [ (b ^. #key . #ski, b ^. #entry . #parentSki, b ^. #entry . #certKey) | b <- w ^. #changed ]
+                        (w ^. #deleted))
+            | (ta, w) <- Map.toList bucketWrites
+            , Map.lookup ta scopes == Just WholeTa
+            , maybe False (^. #validatedWhole) $ Map.lookup ta results
+            , Just dirty <- [Map.lookup ta asked]
+            , Just base  <- [Map.lookup ta bucketBases] ]
+    for_ (Map.toList unasked) $ \(ta, ks) -> 
+        unless (Set.null ks) $
+            logWarn logger $ [i|The run of all of #{ta} changed #{Set.size ks} bucket(s) that no change in the log |] <>
+                             [i|or in the validity of objects asked for, e.g. #{take 5 $ Set.toList ks}.|]
 
     -- The validations of the TAs, their payloads are in the buckets
     let validationsToSave = toPerTA
@@ -781,8 +804,9 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
                           [i|started, they are left as they are.|]
 
     pure (allTAs validationsToSave,
-        Map.map (\r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
-                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas) (r ^. #validatedWhole)) results)
+        Map.mapWithKey (\ta r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
+                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas) (r ^. #validatedWhole)
+                            (Set.size <$> Map.lookup ta unasked)) results)
 
   where
 
@@ -952,7 +976,8 @@ withBuckets summary r = TaValidationResult {
         rsyncPublicationPoints = r ^. #rsyncPublicationPoints <> summary ^. #rsyncPublicationPoints,
         earliestValidityChange = r ^. #earliestValidityChange <> summary ^. #nextChange,
         pendingCas             = r ^. #pendingCas + getSum (summary ^. #pendingCas),
-        validatedWhole         = r ^. #validatedWhole
+        validatedWhole         = r ^. #validatedWhole,
+        unaskedBuckets         = r ^. #unaskedBuckets
     }
 
 -- | What RTR serves, from the buckets of all the TAs

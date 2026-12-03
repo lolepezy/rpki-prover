@@ -325,7 +325,10 @@ data TaValidationResult = TaValidationResult {
         -- | CAs that nothing had been fetched for
         pendingCas             :: Int,
         -- | The run went through the whole TA
-        validatedWhole         :: Bool
+        validatedWhole         :: Bool,
+        -- | How many buckets such a run changed that no change asked for, 
+        -- if it could tell (the safety net, Phase 4)
+        unaskedBuckets         :: Maybe Int
     }
     deriving stock (Eq, Ord, Show, Generic)
     deriving anyclass (TheBinary)

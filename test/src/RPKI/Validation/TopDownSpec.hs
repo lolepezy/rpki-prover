@@ -116,6 +116,7 @@ partialRunGroup :: TestTree
 partialRunGroup =
     testGroup "Partial runs"
         [ HU.testCase "Works out where to start and what is gone" shouldPlanPartialRuns
+        , HU.testCase "Tells the changes of a full run that nothing asked for" shouldFindUnaskedChanges
         , HU.testCase "Logs what is stored, with the digests of manifests" shouldLogStoredObjects
         , HU.testCase "Makes dirty what changes in the log" shouldFindChangedKeys
         , HU.testCase "Validates nothing when nothing is dirty" shouldValidateNothingWithoutDirtyCas
@@ -786,6 +787,29 @@ shouldPlanPartialRuns = do
     HU.assertEqual "What's kept isn't gone, nor what's under it"
         mempty (goneBuckets stored (keys [1]) (keys [2, 4]))
     HU.assertEqual "The bucket of the TA certificate" (Just $ ski 1) (fst <$> rootBucket stored)
+
+
+-- | The safety net (Phase 4), on the tree a ─ b ─ c, and a ─ d
+shouldFindUnaskedChanges :: HU.Assertion
+shouldFindUnaskedChanges = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        keys = Set.fromList . map ski
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing Nothing
+        stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
+                                (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
+        changed n parent = (ski n, ski <$> parent, objectKey 1)
+    HU.assertEqual "A dirty CA, and a new one under it"
+        mempty (unaskedChanges stored (keys [2]) [changed 2 (Just 1), changed 5 (Just 2)] [])
+    HU.assertEqual "Under a dirty CA, and on down through the ones that changed"
+        mempty (unaskedChanges stored (keys [1]) [changed 2 (Just 1), changed 3 (Just 2)] [ski 4])
+    HU.assertEqual "Not under a CA that didn't change"
+        (keys [3]) (unaskedChanges stored (keys [1]) [changed 3 (Just 2)] [])
+    HU.assertEqual "Nor when nothing is dirty"
+        (keys [2, 4]) (unaskedChanges stored mempty [changed 2 (Just 1)] [ski 4])
+    HU.assertEqual "The TA certificate isn't logged, a new one asks for its bucket"
+        mempty (unaskedChanges stored mempty [(ski 1, Nothing, objectKey 2), changed 2 (Just 1)] [])
+    HU.assertEqual "The same one doesn't"
+        (keys [1]) (unaskedChanges stored mempty [changed 1 Nothing] [])
 
 
 -- | Decision 6: storing an object logs its AKI, a manifest its digest too.

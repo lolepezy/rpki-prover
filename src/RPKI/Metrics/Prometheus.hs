@@ -31,7 +31,8 @@ data PrometheusMetrics = PrometheusMetrics {
         fetchStatus       :: Vector Text Gauge,
         uniqueVrpCounter  :: Vector Text Gauge,
         validObjectNumberPerTa   :: Vector (Text, Text) Gauge,
-        validObjectNumberPerRepo :: Vector (Text, Text) Gauge
+        validObjectNumberPerRepo :: Vector (Text, Text) Gauge,
+        unaskedBuckets           :: Vector Text Gauge
     }
     deriving (Generic)
 
@@ -69,6 +70,11 @@ createPrometheusMetrics Config {..} = do
     validObjectNumberPerRepo <- register
             $ vector ("repository", "type")
             $ gauge (Info (metricsPrefix <> "object_total") "Number of valid objects of different types per repository")
+    unaskedBuckets <- register
+            $ vector ("trustanchor" :: Text)
+            $ gauge (Info (metricsPrefix <> "full_validation_unasked_changes") 
+                          ("CAs whose buckets the last validation of the whole TA changed although no change " <> 
+                           "of an object asked for them; anything but 0 points to a missed revalidation"))
 
     pure $ PrometheusMetrics {..}
 
@@ -80,6 +86,13 @@ updatePrometheusForRepository :: (MonadIO m, MonadMonitor m) => RpkiURL -> TimeM
 updatePrometheusForRepository rpkiUrl downloadTime_ PrometheusMetrics {..} = do
     let (URI uri) = getURL rpkiUrl
     withLabel downloadTime uri $ flip setGauge $ fromIntegral $ unTimeMs downloadTime_
+
+
+-- | The safety net (Phase 4): the buckets the last run of the whole TA 
+-- changed that no change asked for
+updateUnaskedBuckets :: (MonadIO m, MonadMonitor m) => PrometheusMetrics -> TaName -> Int -> m ()
+updateUnaskedBuckets PrometheusMetrics {..} (TaName ta) n = 
+    withLabel unaskedBuckets ta $ flip setGauge $ fromIntegral n
 
 
 -- | The metrics of a run, with the counts that are kept apart from them, 

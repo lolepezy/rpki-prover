@@ -203,3 +203,41 @@ goneBuckets stored validated kept = runIdentity $
 -- | The bucket of the TA certificate
 rootBucket :: Map SKI StoredBucket -> Maybe (SKI, StoredBucket)
 rootBucket stored = listToMaybe [ (ski, b) | (ski, b) <- Map.toList stored, isNothing b.parentSki ]
+
+-- | The safety net (Phase 4): the buckets a run of the whole TA changed or 
+-- found gone that a partial run, asked for the same changes, wouldn't have 
+-- reached. Such a change asked for nothing, e.g. a trigger is missing.
+--
+-- A partial run goes from the dirty CAs down through the CAs it validates 
+-- again, so a change is asked for when the CA is dirty, or its parent is,
+-- or its parent changed too and that was asked for. The certificate of the 
+-- TA isn't in the change log, a root bucket with another one is asked for.
+unaskedChanges :: Map SKI StoredBucket 
+               -- | The CAs a partial run would have been asked for: those of 
+               -- the changes in the log and the due ones
+               -> Set SKI
+               -- | The buckets that changed or are new, with their parent and 
+               -- certificate
+               -> [(SKI, Maybe SKI, ObjectKey)]
+               -- | The ones that are gone
+               -> [SKI]
+               -> Set SKI
+unaskedChanges stored dirty changed deleted = 
+    Map.keysSet $ Map.filterWithKey (\k _ -> not $ asked Set.empty k) touched
+  where
+    touched = Map.fromList $ 
+        [ (k, (parent, Just certKey)) | (k, parent, certKey) <- changed ] <>
+        [ (k, (parentOfMap stored k, Nothing)) | k <- deleted ]
+
+    asked seen k
+        | k `Set.member` dirty = True
+        -- Stored buckets don't make a loop, but a broken table shouldn't hang
+        | k `Set.member` seen  = False
+        | otherwise = case Map.lookup k touched of
+            -- An untouched CA asks for nothing under it
+            Nothing                      -> False
+            Just (Nothing, Just certKey) -> 
+                maybe True ((/= certKey) . (.certKey)) (Map.lookup k stored)
+            Just (Nothing, Nothing)      -> False
+            Just (Just parent, _)        -> 
+                parent `Set.member` dirty || asked (Set.insert k seen) parent
