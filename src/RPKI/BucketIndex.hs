@@ -63,13 +63,14 @@ data TaTotals = TaTotals {
         fetcheables            :: Map (RpkiURL, Maybe RpkiURL) Int,
         rsyncPublicationPoints :: Map RsyncURL Int,
         pendingCas             :: Int,
+        objectCount            :: Int,
         metricsByTa            :: MonoidalMap TaName ValidationMetric,
         metricsByRepository    :: MonoidalMap RpkiURL ValidationMetric
     }
     deriving stock (Show, Eq, Generic)
 
 emptyTotals :: TaTotals
-emptyTotals = TaTotals mempty mempty 0 mempty mempty
+emptyTotals = TaTotals mempty mempty 0 0 mempty mempty
 
 -- | Count a bucket's summary in, 1, or out, -1
 countSummary :: Int -> BucketSummary -> TaTotals -> TaTotals
@@ -80,6 +81,7 @@ countSummary n s t = TaTotals {
                                     , fallback <- Nothing : map Just (Set.toList fallbacks) ],
         rsyncPublicationPoints = counted (t ^. #rsyncPublicationPoints) (Set.toList $ s ^. #rsyncPublicationPoints),
         pendingCas             = t ^. #pendingCas + n * getSum (s ^. #pendingCas),
+        objectCount            = t ^. #objectCount + n * getSum (s ^. #objectCount),
         metricsByTa            = summed (t ^. #metricsByTa) (s ^. #metricsByTa),
         metricsByRepository    = summed (t ^. #metricsByRepository) (s ^. #metricsByRepository)
     }
@@ -124,6 +126,7 @@ taSummary idx ta = BucketSummary {
         rsyncPublicationPoints = Map.keysSet $ totals ^. #rsyncPublicationPoints,
         pendingCas             = Sum $ totals ^. #pendingCas,
         nextChange             = maybe mempty (^. #nextChange) $ Map.lookup ta $ idx ^. #perTa,
+        objectCount            = Sum $ totals ^. #objectCount,
         metricsByTa            = totals ^. #metricsByTa,
         metricsByRepository    = totals ^. #metricsByRepository
     }

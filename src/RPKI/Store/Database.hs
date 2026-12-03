@@ -1458,7 +1458,7 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
             changed <- queryNamed conn
                 [sql|
                     SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps,
-                           b.pps, b.next_change, b.metrics FROM ca_buckets b
+                           b.pps, b.next_change, b.object_count, b.metrics FROM ca_buckets b
                     JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
                     WHERE b.valid_to IS NULL AND b.valid_from > :since
                 |] [":since" := fromMaybe (asVersion minBound) since]
@@ -1476,13 +1476,13 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
                 Nothing      -> pure []
                 Just version -> query conn
                     [sql|
-                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.metrics FROM ca_buckets b
+                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.object_count, b.metrics FROM ca_buckets b
                         JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
                         WHERE b.valid_to > ? AND b.valid_from <= ?
                     |] (version, version)
-            let summaryOf pps nextChange metrics = 
+            let summaryOf pps nextChange objectCount metrics = 
                     bucketSummary (deserialiseCompressed pps) 
-                        (EarliestValidityChange $ Instant nextChange) 
+                        (EarliestValidityChange $ Instant nextChange) objectCount
                         (maybe mempty deserialiseCompressed metrics)
             let payloads :: Maybe BS.ByteString -> Maybe BS.ByteString -> Maybe BS.ByteString -> Payloads
                 payloads roas aspas bgps = (mempty :: Payloads)
@@ -1490,10 +1490,10 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
                     & #aspas    .~ maybe mempty deserialiseCompressed aspas
                     & #bgpCerts .~ maybe mempty deserialiseCompressed bgps
             pure $ Just BucketChanges {
-                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps, summaryOf pps nextChange metrics)
-                          | (ta, ski, hash, roas, aspas, bgps, pps, nextChange, metrics) <- changed ],
-                replaced = [ (BucketKey (TaName ta) ski, summaryOf pps nextChange metrics)
-                           | (ta, ski, pps, nextChange, metrics) <- replaced ],
+                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps, summaryOf pps nextChange objectCount metrics)
+                          | (ta, ski, hash, roas, aspas, bgps, pps, nextChange, objectCount, metrics) <- changed ],
+                replaced = [ (BucketKey (TaName ta) ski, summaryOf pps nextChange objectCount metrics)
+                           | (ta, ski, pps, nextChange, objectCount, metrics) <- replaced ],
                 deleted = [ BucketKey (TaName ta) ski | (ta, ski) <- deleted ],
                 upTo    = upTo
             }

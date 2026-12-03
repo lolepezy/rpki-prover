@@ -70,6 +70,7 @@ import           RPKI.Store.Types                (ObjectChange (..))
 import           RPKI.AppContext
 import           RPKI.Metrics.Prometheus
 import           RPKI.RRDP.Types
+import           RPKI.Repository                 (repositoryCount)
 import           RPKI.TAL
 import           RPKI.Util                     
 import           RPKI.Time
@@ -429,7 +430,19 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                         when (pending > 0) $
                             logDebug logger [i|#{ta}: #{pending} CA(s) with nothing fetched and publication points not tried yet.|]
 
-                    adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
+                    -- §3.4: a run of some CAs can't tell whether its TA went over the 
+                    -- limits of a TA, the buckets of the TA can. One that did is validated
+                    -- whole, which cuts it where the limits do, and the repositories it 
+                    -- found wait for that.
+                    let overLimits = Map.keysSet $ Map.filterWithKey 
+                            (\ta r -> not (r ^. #validatedWhole) && overTaLimits (config ^. typed @ValidationConfig) (taSummary idx ta) r) discovered
+                    unless (Set.null overLimits) $ do 
+                        logWarn logger $ [i|#{Set.toList overLimits} went over the limits of a TA in a run of some |] <> 
+                                         [i|of their CAs, will validate them whole.|]
+                        requestRevalidation (workflowShared ^. #tasToValidate) $ Map.fromSet (const ValidateWhole) overLimits
+
+                    adjustFetchers appContext 
+                        (fmap (^. #discoveredRepositories) $ discovered `Map.withoutKeys` overLimits) workflowShared
                     -- What this validation found replaces what the previous ones did
                     let validatedAt = versionToInstant worldVersion
                         dueAfter r  = dueAfterValidation revalidationInterval validatedAt 
@@ -924,6 +937,13 @@ catchUpBucketIndex AppContext {..} =
         pure (fst r, r)
   where
     rtrRows c = [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
+
+-- | Whether a TA has more objects or repositories than a run of all of it 
+-- would go through, see `validateCa` in TopDown
+overTaLimits :: ValidationConfig -> BucketSummary -> TaValidationResult -> Bool
+overTaLimits validationConfig summary r = 
+    getSum (summary ^. #objectCount) > validationConfig ^. #maxTotalTreeSize
+    || repositoryCount (r ^. #discoveredRepositories) > validationConfig ^. #maxTaRepositories
 
 -- | What a TA found: what's in its buckets and what the worker found outside them
 withBuckets :: BucketSummary -> TaValidationResult -> TaValidationResult

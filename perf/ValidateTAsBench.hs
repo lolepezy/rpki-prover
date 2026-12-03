@@ -393,7 +393,7 @@ runIteration i appContext@AppContext {..} fixedNow dumpDir dirty dieBeforeSave t
 
     -- R6, §3.6: what the main process puts together of a TA's publication 
     -- points, pending CAs, next change and metrics is what its buckets have
-    let summaryOf b = bucketSummary (b ^. #pps) (b ^. #nextChange) (b ^. #state . #topDownMetric)
+    let summaryOf b = bucketSummary (b ^. #pps) (b ^. #nextChange) (b ^. #objectCount) (b ^. #state . #topDownMetric)
         summaries = and
             [ foldMap summaryOf bs == taSummary index ta
             | (ta, r) <- Map.toList results, Just (AllBuckets bs) <- [r ^. #buckets] ]

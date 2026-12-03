@@ -23,6 +23,7 @@ import           Data.Int                          (Int64)
 import           Data.Ord                          (Down(..))
 import           Data.Hourglass                    (Seconds(..))
 import           Data.IORef
+import           Data.Monoid                       (Sum (..))
 import qualified GHC.Exts.Heap                     as Heap
 import           System.Mem                        (performMajorGC)
 
@@ -49,7 +50,7 @@ import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
                                                    bucketContentHash)
-import           RPKI.BucketIndex                 (BucketIndex, applyBucketChanges, loadBucketIndex)
+import           RPKI.BucketIndex                 (BucketIndex, applyBucketChanges, loadBucketIndex, taSummary)
 import           RPKI.Workflow                    (catchUpBucketIndex)
 import qualified Data.Map.Monoidal.Strict          as MonoidalMap
 import           Data.Tuple.Strict
@@ -1608,6 +1609,8 @@ shouldCatchUpBucketIndex io = do
              (index3 ^. #totals))
     HU.assertEqual "Only ripe changed" (Set.singleton ripe) changedTas
     HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
+    HU.assertEqual "The objects of a TA are the ones of its buckets, for the limits of a TA" 
+        (Sum 2, Sum 1) (taSummary index3 ripe ^. #objectCount, taSummary index3 apnic ^. #objectCount)
 
 -- | The slices of an index that are still to be computed. One of them keeps
 -- the bucket it's to be computed from, with the bucket's VRPs.

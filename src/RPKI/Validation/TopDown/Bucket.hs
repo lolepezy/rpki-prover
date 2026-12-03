@@ -111,6 +111,8 @@ data BucketSummary = BucketSummary {
         rsyncPublicationPoints :: Set RsyncURL,
         pendingCas             :: Sum Int,
         nextChange             :: EarliestValidityChange,
+        -- | The objects the run went through, for the limits of a TA
+        objectCount            :: Sum Int,
         metricsByTa            :: MonoidalMap TaName ValidationMetric,
         metricsByRepository    :: MonoidalMap RpkiURL ValidationMetric
     }
@@ -118,12 +120,13 @@ data BucketSummary = BucketSummary {
     deriving Semigroup via GenericSemigroup BucketSummary
     deriving Monoid    via GenericMonoid BucketSummary
 
-bucketSummary :: BucketPPs -> EarliestValidityChange -> Metrics -> BucketSummary
-bucketSummary pps nextChange metrics = BucketSummary {
+bucketSummary :: BucketPPs -> EarliestValidityChange -> Int -> Metrics -> BucketSummary
+bucketSummary pps nextChange objectCount metrics = BucketSummary {
         fetcheables            = pps ^. #fetcheables,
         rsyncPublicationPoints = pps ^. #rsyncPublicationPoints,
         pendingCas             = Sum $ pps ^. #pendingCas,
         nextChange             = nextChange,
+        objectCount            = Sum objectCount,
         metricsByTa            = countsOnly <$> grouped ^. #byTa,
         metricsByRepository    = countsOnly <$> grouped ^. #byRepository
     }
