@@ -48,7 +48,7 @@ import           RPKI.Store.Database               (DB(..), Tx(..), roTx, rwTx)
 import qualified RPKI.Store.Database               as DB
 import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
-import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
+import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketManifest (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
                                                    bucketContentHash)
 import           RPKI.BucketIndex                 (BucketIndex, applyBucketChanges, loadBucketIndex, taSummary)
 import           RPKI.Workflow                    (catchUpBucketIndex)
@@ -265,6 +265,7 @@ bucketStoreGroup = testGroup "Bucket storage test"
     , dbTestCase "Should refuse buckets of a version that isn't newer" shouldRefuseOlderBucketVersion
     , HU.testCase "Should make versions newer than the latest one" shouldMakeNewerVersions
     , dbTestCase "Should bring the bucket index up to date over versions it skipped" shouldCatchUpBucketIndex
+    , dbTestCase "Should read back what a bucket has as it was written" shouldReadBucketContents
     , HU.testCase "Should read all buckets again when the version of the index is pruned" shouldReloadPrunedBucketIndex
     ]
 
@@ -1611,6 +1612,30 @@ shouldCatchUpBucketIndex io = do
     HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
     HU.assertEqual "The objects of a TA are the ones of its buckets, for the limits of a TA" 
         (Sum 2, Sum 1) (taSummary index3 ripe ^. #objectCount, taSummary index3 apnic ^. #objectCount)
+
+-- | The safety net (Phase 4) tells a bucket with other content from one built
+-- from another manifest by what is stored
+shouldReadBucketContents :: IO DB -> HU.Assertion
+shouldReadBucketContents io = do
+    db <- io
+    let ripe = TaName "ripe"
+        v1 = asVersion 100
+        ski n = SKI $ mkKI $ BS.replicate 20 n
+    seedActiveTaNames db [ripe]
+    [b1, b2] <- sequence [ payloadBucket ripe n <$> QC.generate QC.arbitrary | n <- [1, 2] ]
+    void $ saveTestBuckets db v1 ripe [b1, b2]
+    stored <- roTx db $ \tx -> DB.getBucketContents tx ripe [ski 1, ski 2, ski 3]
+    HU.assertEqual "The same as written, nothing for a key without a bucket"
+        (Map.fromList [(ski 1, DB.bucketContent b1), (ski 2, DB.bucketContent b2)]) stored
+    let rebuilt = b1 & #manifest ?~ BucketManifest (objectKey_ 7) (objectKey_ 8) (U.sha256s "m") (U.sha256s "c")
+                     & #objectCount .~ 5
+        objectKey_ = ObjectKey . asKey
+    HU.assertEqual "Built from another manifest, the same content" 
+        (DB.bucketContent b1) (DB.bucketContent rebuilt)
+    HU.assertBool "Other payloads, other content" $ 
+        DB.bucketContent b1 /= DB.bucketContent (b1 & #payloads .~ (b2 ^. #payloads))
+        || b1 ^. #payloads == b2 ^. #payloads
+
 
 -- | The slices of an index that are still to be computed. One of them keeps
 -- the bucket it's to be computed from, with the bucket's VRPs.

@@ -756,19 +756,33 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
 
     -- The safety net (Phase 4): what a run of the whole TA changed that a 
     -- partial run, asked for the same changes, wouldn't have reached
-    let unasked = Map.fromList 
-            [ (ta, unaskedChanges (base ^. #buckets) dirty 
+    let unaskedAll = Map.fromList 
+            [ (ta, (unaskedChanges (base ^. #buckets) dirty 
                         [ (b ^. #key . #ski, b ^. #entry . #parentSki, b ^. #entry . #certKey) | b <- w ^. #changed ]
-                        (w ^. #deleted))
+                        (w ^. #deleted), w))
             | (ta, w) <- Map.toList bucketWrites
             , Map.lookup ta scopes == Just WholeTa
             , maybe False (^. #validatedWhole) $ Map.lookup ta results
             , Just dirty <- [Map.lookup ta asked]
             , Just base  <- [Map.lookup ta bucketBases] ]
-    for_ (Map.toList unasked) $ \(ta, ks) -> 
-        unless (Set.null ks) $
-            logWarn logger $ [i|The run of all of #{ta} changed #{Set.size ks} bucket(s) that no change in the log |] <>
-                             [i|or in the validity of objects asked for, e.g. #{take 5 $ Set.toList ks}.|]
+    -- Of those, the ones with other payloads, issues, publication points or 
+    -- entry. The others are built from another manifest or CRL with the same
+    -- objects, which isn't a reason for a partial run to validate a CA again
+    -- (decision 6); such a bucket is due when its manifest expires.
+    unasked <- fmap Map.fromList $ forM (Map.toList unaskedAll) $ \(ta, (ks, w)) -> do
+        stored <- if Set.null ks then pure mempty 
+                    else DB.roTxT database $ \tx -> DB.getBucketContents tx ta $ Set.toList ks
+        let new = Map.fromList [ (b ^. #key . #ski, DB.bucketContent b) 
+                               | b <- w ^. #changed, (b ^. #key . #ski) `Set.member` ks ]
+            changedContent = Set.filter (\k -> Map.lookup k stored /= Map.lookup k new) ks
+        unless (Set.null changedContent) $
+            logWarn logger $ [i|The run of all of #{ta} changed #{Set.size changedContent} bucket(s) that no change |] <>
+                             [i|in the log or in the validity of objects asked for, e.g. #{take 5 $ Set.toList changedContent}.|]
+        let builtAnew = Set.size ks - Set.size changedContent
+        when (builtAnew > 0) $
+            logDebug logger $ [i|The run of all of #{ta} built #{builtAnew} bucket(s) from another manifest or CRL |] <>
+                              [i|with the same objects.|]
+        pure (ta, changedContent)
 
     -- The validations of the TAs, their payloads are in the buckets
     let validationsToSave = toPerTA

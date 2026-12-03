@@ -47,6 +47,7 @@ module RPKI.Store.Database (
     getCurrentBuckets, prepareBucketWrites, saveBuckets,
     issuersOfSki, getCaShortcutByKey, getChangeLogHead, getObjectChanges,
     getStoredBuckets, getStoredChildren, getRootBucket, getDueBuckets,
+    BucketContent (..), bucketContent, getBucketContents,
     BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
@@ -1383,9 +1384,9 @@ saveBuckets (Tx conn) version writes = liftIO $ do
             (version, ta, ski)
         changes conn
 
-    insert ta CaBucket {..} = do
+    insert ta bucket@CaBucket {..} = do
         let CaEntry {..} = entry
-        let nonEmpty a = if a == mempty then Nothing else Just $ serialiseCompressed a
+        let BucketContent {..} = bucketContent bucket
         executeNamed conn
             [sql|
                 INSERT INTO ca_buckets
@@ -1405,19 +1406,63 @@ saveBuckets (Tx conn) version writes = liftIO $ do
             , ":crl_key"      := fmap (.crlKey) manifest
             , ":mft_digest"   := fmap (.mftDigest) manifest
             , ":crl_digest"   := fmap (.crlDigest) manifest
-            , ":entry"        := serialiseCompressed entry
+            , ":entry"        := entryBlob
             , ":next_change"  := let EarliestValidityChange (Instant t) = nextChange in t
             , ":object_count" := objectCount
             , ":content_hash" := contentHash
-            , ":roas"         := nonEmpty (payloads ^. #roas)
-            , ":aspas"        := nonEmpty (payloads ^. #aspas)
-            , ":spls"         := nonEmpty (payloads ^. #spls)
-            , ":bgps"         := nonEmpty (payloads ^. #bgpCerts)
-            , ":gbrs"         := nonEmpty (payloads ^. #gbrs)
-            , ":state"        := nonEmpty (state & typed @Metrics .~ mempty)
-            , ":metrics"      := nonEmpty (state ^. typed @Metrics)
-            , ":pps"          := serialiseCompressed pps
+            , ":roas"         := roasBlob
+            , ":aspas"        := aspasBlob
+            , ":spls"         := splsBlob
+            , ":bgps"         := bgpsBlob
+            , ":gbrs"         := gbrsBlob
+            , ":state"        := stateBlob
+            , ":metrics"      := nonEmptyBlob (state ^. typed @Metrics)
+            , ":pps"          := ppsBlob
             ]
+
+-- | What a bucket has, as it's stored, apart from how it was built: its entry,
+-- payloads, issues and publication points. Buckets with the same differ in the
+-- manifest and CRL they were built from, the objects counted, when they change
+-- next and the metrics.
+data BucketContent = BucketContent {
+        entryBlob :: BS.ByteString,
+        roasBlob  :: Maybe BS.ByteString,
+        aspasBlob :: Maybe BS.ByteString,
+        splsBlob  :: Maybe BS.ByteString,
+        bgpsBlob  :: Maybe BS.ByteString,
+        gbrsBlob  :: Maybe BS.ByteString,
+        stateBlob :: Maybe BS.ByteString,
+        ppsBlob   :: BS.ByteString
+    }
+    deriving stock (Show, Eq, Generic)
+
+bucketContent :: CaBucket -> BucketContent
+bucketContent CaBucket {..} = BucketContent {
+        entryBlob = serialiseCompressed entry,
+        roasBlob  = nonEmptyBlob $ payloads ^. #roas,
+        aspasBlob = nonEmptyBlob $ payloads ^. #aspas,
+        splsBlob  = nonEmptyBlob $ payloads ^. #spls,
+        bgpsBlob  = nonEmptyBlob $ payloads ^. #bgpCerts,
+        gbrsBlob  = nonEmptyBlob $ payloads ^. #gbrs,
+        stateBlob = nonEmptyBlob $ state & typed @Metrics .~ mempty,
+        ppsBlob   = serialiseCompressed pps
+    }
+
+-- | NULL for nothing, so that a reader of a type reads only the rows that have it
+nonEmptyBlob :: (Eq a, Monoid a, AsStorable a) => a -> Maybe BS.ByteString
+nonEmptyBlob a = if a == mempty then Nothing else Just $ serialiseCompressed a
+
+-- | The content of the current buckets of a TA with these keys
+getBucketContents :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI BucketContent)
+getBucketContents (Tx conn) (TaName ta) skis = liftIO $
+    fmap (Map.fromList . concat) $ forM skis $ \ski -> 
+        map (\(entryBlob, roasBlob, aspasBlob, splsBlob, bgpsBlob, gbrsBlob, stateBlob, ppsBlob) -> 
+                (ski, BucketContent {..})) <$> 
+            query conn
+                [sql|
+                    SELECT entry, roas, aspas, spls, bgps, gbrs, state, pps FROM ca_buckets
+                    WHERE ta_name = ? AND ski = ? AND valid_to IS NULL
+                |] (ta, ski)
 
 -- | The buckets of a version, with the version that produced their content
 getBucketHashesAt :: MonadIO m => Tx mode -> WorldVersion -> m (Map.Map BucketKey (T2 WorldVersion Hash))
