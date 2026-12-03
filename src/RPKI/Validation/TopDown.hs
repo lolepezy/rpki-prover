@@ -149,12 +149,15 @@ data TopDownResult = TopDownResult {
         -- finish, then its stored buckets stay; none if its validation failed.
         buckets                :: Maybe TaBuckets,
         -- | Certificates waiting for keys that others have (§3.3)
-        claimants              :: Set Claimant
+        claimants              :: Set Claimant,
+        -- | The run went through the whole TA, and it's in the buckets as it 
+        -- is now. Only such a run moves the TA's periodic validation (Phase 4).
+        validatedWhole         :: Bool
     }
     deriving stock (Show, Eq, Ord, Generic)    
 
 fromValidations :: ValidationState -> TopDownResult
-fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty Nothing mempty
+fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty Nothing mempty False
 
 data TroubledChildLoadPath = TroubledFromParsed | TroubledFromOriginal
     deriving stock (Show, Eq, Ord, Generic)
@@ -294,6 +297,7 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
                     -- before buckets, so it has no buckets. What they reported is
                     -- in the validations of the TA.
                     & #buckets ?~ AllBuckets []
+                    & #validatedWhole .~ True
 
         Right RunOutcome {..} -> do
             -- What the buckets the run validated were, so that the unchanged
@@ -332,6 +336,7 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
                     earliestValidityChange = earliestNotValidAfter <> becomingValid (taValidations ^. typed),
                     pendingCas             = Sum $ outside ^. #pendingCas,
                     buckets                = Just taBuckets,
+                    validatedWhole         = isNothing gone,
                     ..
                 }
 

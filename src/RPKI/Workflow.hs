@@ -431,11 +431,15 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
                     adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
                     -- What this validation found replaces what the previous ones did
+                    let validatedAt = versionToInstant worldVersion
+                        dueAfter r  = dueAfterValidation revalidationInterval validatedAt 
+                                        (r ^. #validatedWhole) (r ^. #earliestValidityChange)
                     atomically $ do
-                        modifyTVar' (workflowShared ^. #nextValidation) $ Map.union $
-                            fmap (dueAfterValidation revalidationInterval (versionToInstant worldVersion)
-                                    . (^. #earliestValidityChange))
-                                discovered
+                        modifyTVar' (workflowShared ^. #nextValidation) $ \dues -> 
+                            Map.foldlWithKey' 
+                                (\ds ta r -> Map.insert ta (dueAfter r $ Map.findWithDefault 
+                                                (dueFirst revalidationInterval validatedAt) ta ds) ds) 
+                                dues discovered
                         modifyTVar' (appState ^. #rsyncPublicationPoints) $ Map.union $
                             fmap (^. #rsyncPublicationPoints) discovered
                     atomically $ modifyTVar' (workflowShared ^. #pendingCas) $ Map.union $
@@ -765,7 +769,7 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
 
     pure (allTAs validationsToSave,
         Map.map (\r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
-                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas)) results)
+                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas) (r ^. #validatedWhole)) results)
 
   where
 
@@ -927,7 +931,8 @@ withBuckets summary r = TaValidationResult {
         discoveredRepositories = r ^. #discoveredRepositories <> summary ^. #fetcheables,
         rsyncPublicationPoints = r ^. #rsyncPublicationPoints <> summary ^. #rsyncPublicationPoints,
         earliestValidityChange = r ^. #earliestValidityChange <> summary ^. #nextChange,
-        pendingCas             = r ^. #pendingCas + getSum (summary ^. #pendingCas)
+        pendingCas             = r ^. #pendingCas + getSum (summary ^. #pendingCas),
+        validatedWhole         = r ^. #validatedWhole
     }
 
 -- | What RTR serves, from the buckets of all the TAs

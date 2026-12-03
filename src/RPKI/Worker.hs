@@ -323,7 +323,9 @@ data TaValidationResult = TaValidationResult {
         rsyncPublicationPoints :: Set.Set RsyncURL,
         earliestValidityChange :: EarliestValidityChange,
         -- | CAs that nothing had been fetched for
-        pendingCas             :: Int
+        pendingCas             :: Int,
+        -- | The run went through the whole TA
+        validatedWhole         :: Bool
     }
     deriving stock (Eq, Ord, Show, Generic)
     deriving anyclass (TheBinary)

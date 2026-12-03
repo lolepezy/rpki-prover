@@ -24,11 +24,12 @@ import           RPKI.Workflow.Shared
 
 revalidationOnExpirySpec :: TestTree
 revalidationOnExpirySpec = testGroup "Revalidation when TAs are due" [
-        HU.testCase "Revalidates a TA right after its first object expires" shouldRevalidateOnExpiry,
+        HU.testCase "Revalidates the CAs that changed right after the first object expires" shouldRevalidateOnExpiry,
         HU.testCase "Doesn't revalidate when the expiration time moves on" shouldNotRevalidateForOldExpiration,
         HU.testCase "Revalidates when validations find the same expiration time again" shouldRevalidateForSameExpiration,
-        HU.testCase "Revalidates again an interval later, unless a validation tells otherwise" shouldRevalidatePeriodically,
-        HU.testCase "Is due at the first object to expire, or an interval after the validation" shouldBeDueAfterValidation
+        HU.testCase "Revalidates whole again an interval later, unless a validation tells otherwise" shouldRevalidatePeriodically,
+        HU.testCase "Is due at the first object to expire, or an interval after the validation" shouldBeDueAfterValidation,
+        HU.testCase "Is due whole an interval after the last validation of all of it" shouldBeDueAfterPartialValidation
     ]
 
 
@@ -36,7 +37,8 @@ shouldRevalidateOnExpiry :: HU.Assertion
 shouldRevalidateOnExpiry = withDueLoop 3600 $ \nextValidation tasToValidate -> do
     expiresAt <- inSeconds 1
     later     <- inSeconds 3000
-    atomically $ writeTVar nextValidation $ Map.fromList [(ripe, ValidityChange expiresAt), (arin, Periodic later)]
+    atomically $ writeTVar nextValidation $ 
+        Map.fromList [(ripe, Due later (Just expiresAt)), (arin, Due later Nothing)]
 
     early <- revalidatedWithin 500_000 tasToValidate ripe
     HU.assertBool "Not before the object expires" (not early)
@@ -47,20 +49,18 @@ shouldRevalidateOnExpiry = withDueLoop 3600 $ \nextValidation tasToValidate -> d
     HU.assertEqual "The CAs that changed" (Just ValidateChanged) requested
 
     left <- readTVarIO nextValidation
-    HU.assertBool "The TA is due again an interval later" $
-        case Map.lookup ripe left of
-            Just (Periodic t) -> t > later
-            _                 -> False
-    HU.assertEqual "The other TA isn't due yet" (Just $ Periodic later) (Map.lookup arin left)
+    HU.assertEqual "The TA is due whole when it was, and for the validity of its objects when a validation says"
+        (Just $ Due later Nothing) (Map.lookup ripe left)
+    HU.assertEqual "The other TA isn't due yet" (Just $ Due later Nothing) (Map.lookup arin left)
 
 
 shouldNotRevalidateForOldExpiration :: HU.Assertion
 shouldNotRevalidateForOldExpiration = withDueLoop 3600 $ \nextValidation tasToValidate -> do
     soon  <- inSeconds 1
     later <- inSeconds 3600
-    atomically $ writeTVar nextValidation $ Map.singleton ripe (ValidityChange soon)
+    atomically $ writeTVar nextValidation $ Map.singleton ripe (Due later (Just soon))
     -- A validation found that the object is re-issued
-    atomically $ modifyTVar' nextValidation $ Map.union $ Map.singleton ripe (ValidityChange later)
+    atomically $ modifyTVar' nextValidation $ Map.union $ Map.singleton ripe (Due later (Just later))
 
     revalidated <- revalidatedWithin 2_000_000 tasToValidate ripe
     HU.assertBool "Not at the old expiration time" (not revalidated)
@@ -71,9 +71,10 @@ shouldNotRevalidateForOldExpiration = withDueLoop 3600 $ \nextValidation tasToVa
 shouldRevalidateForSameExpiration :: HU.Assertion
 shouldRevalidateForSameExpiration = withDueLoop 3600 $ \nextValidation tasToValidate -> do
     expiresAt <- inSeconds 2
-    atomically $ writeTVar nextValidation $ Map.singleton ripe (ValidityChange expiresAt)
+    later     <- inSeconds 3600
+    atomically $ writeTVar nextValidation $ Map.singleton ripe (Due later (Just expiresAt))
     threadDelay 500_000
-    atomically $ modifyTVar' nextValidation $ Map.union $ Map.singleton ripe (ValidityChange expiresAt)
+    atomically $ modifyTVar' nextValidation $ Map.union $ Map.singleton ripe (Due later (Just expiresAt))
 
     revalidated <- revalidatedWithin 4_000_000 tasToValidate ripe
     HU.assertBool "After the object expired" revalidated
@@ -83,7 +84,7 @@ shouldRevalidateForSameExpiration = withDueLoop 3600 $ \nextValidation tasToVali
 shouldRevalidatePeriodically :: HU.Assertion
 shouldRevalidatePeriodically = withDueLoop 1 $ \nextValidation tasToValidate -> do
     soon <- inSeconds 0
-    atomically $ writeTVar nextValidation $ Map.singleton ripe (ValidityChange soon)
+    atomically $ writeTVar nextValidation $ Map.singleton ripe (Due soon Nothing)
 
     first_ <- revalidatedWithin 1_000_000 tasToValidate ripe
     HU.assertBool "When it's due" first_
@@ -102,15 +103,30 @@ shouldBeDueAfterValidation :: HU.Assertion
 shouldBeDueAfterValidation = do
     let validatedAt = Instant 0
         inSeconds_ s = momentAfter validatedAt s
+        before = Due (inSeconds_ 100) Nothing
     HU.assertEqual "An object expires before the interval is over"
-        (ValidityChange $ inSeconds_ 600)
-        (dueAfterValidation 900 validatedAt (EarliestValidityChange $ inSeconds_ 600))
+        (Due (inSeconds_ 900) (Just $ inSeconds_ 600))
+        (dueAfterValidation 900 validatedAt True (EarliestValidityChange $ inSeconds_ 600) before)
     HU.assertEqual "Nothing changes before the interval is over"
-        (Periodic $ inSeconds_ 900)
-        (dueAfterValidation 900 validatedAt (EarliestValidityChange $ inSeconds_ 3600))
+        (Due (inSeconds_ 900) Nothing)
+        (dueAfterValidation 900 validatedAt True (EarliestValidityChange $ inSeconds_ 3600) before)
     HU.assertEqual "Nothing ever changes"
-        (Periodic $ inSeconds_ 900)
-        (dueAfterValidation 900 validatedAt mempty)
+        (Due (inSeconds_ 900) Nothing)
+        (dueAfterValidation 900 validatedAt True mempty before)
+
+
+-- A TA validated in part after every fetch is still validated whole
+shouldBeDueAfterPartialValidation :: HU.Assertion
+shouldBeDueAfterPartialValidation = do
+    let validatedAt = Instant 0
+        inSeconds_ s = momentAfter validatedAt s
+        before = Due (inSeconds_ 100) (Just $ inSeconds_ 50)
+    HU.assertEqual "The periodic moment stays, the validity change is the run's"
+        (Due (inSeconds_ 100) (Just $ inSeconds_ 60))
+        (dueAfterValidation 900 validatedAt False (EarliestValidityChange $ inSeconds_ 60) before)
+    HU.assertEqual "A validity change after the periodic moment is part of the periodic validation"
+        (Due (inSeconds_ 100) Nothing)
+        (dueAfterValidation 900 validatedAt False (EarliestValidityChange $ inSeconds_ 600) before)
 
 
 -- The loop running, with the moments it waits for 
