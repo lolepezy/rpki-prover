@@ -891,7 +891,24 @@ medians of 7 requests (`apitime-*.txt` in `~/tmp/rpki/per-ca-validation/api`).
   the system is as of the version.
 - **The current version from memory** (`bbb3b58a`): `/api/metrics` from what the page
   was rendered with, and `?version=` of the current version as without a version.
-- **Left:** the in-memory VRP endpoints are ~60 ms slower because GC copies twice the
-  live heap (103 MB against master's 55 MB), more than the bucket index should need;
-  and reading the VRPs of an older version reads ~49k bucket rows instead of 5 per-TA
-  ones (~1 s).
+- **The live heap** (`f128963d`, `65aac957`): the in-memory VRP endpoints were ~60 ms
+  slower because GC copied a live heap of 106 MB against master's 58 MB (`-hT`, minimum
+  over samples). Found with an info-table (`-hi`) and a retainer (`-hr`) profile:
+  - The strict `fromDistinctAscList` of containers 0.7 forces only every other value
+    (`next (State1 l stk) (kx, x) = State0 (Push kx x l stk)`). Half the slices of the
+    index were thunks that kept their bucket: after a load a copy of its VRPs, after a
+    catch-up a view of the TA's previous VRP arrays. The slices are now evaluated
+    before they go into the map; the catch-up test checks it with `GHC.Exts.Heap`.
+    106 -> 82 MB.
+  - Counting the unique VRPs through the payloads kept them there (~13 MB), for RTR
+    and the validity API. Without either they are counted apart and dropped. 82 ->
+    68.5 MB.
+  - What's left over master is the index: its maps, slices and keys, ~10 MB.
+
+  | In memory | master | before | after |
+  |---|---|---|---|
+  | `vrps.csv` | 191 ms | 249 ms | 216 ms |
+  | `vrps-unique.csv` | 250 ms | 298 ms | 266 ms |
+
+- **Left:** reading the VRPs of an older version reads ~49k bucket rows instead of 5
+  per-TA ones (~1 s).
