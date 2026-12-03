@@ -44,7 +44,7 @@ import           System.Posix.Signals
 
 import           RPKI.AppState
 import           RPKI.BucketIndex
-import           RPKI.RTR.UniqueVrps (countUniqueVrps)
+import           RPKI.RTR.UniqueVrps (countUniqueVrps, toUniqueVrps)
 import           RPKI.AppMonad
 import           RPKI.AppTypes
 import           RPKI.Config
@@ -437,7 +437,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                 (r, elapsed) <- timedMS $ do
                     let !rtrPayloads = rtrPayloadsOf idx
                     -- Counted before the write transaction, it sorts all the VRPs
-                    countsVS <- uniqueVrpCountsState idx rtrPayloads
+                    countsVS <- uniqueVrpCountsState config idx rtrPayloads
                     let commonVS = slurmVS <> limitsVS <> countsVS
                     DB.rwTxT database $ \tx -> do
                         for_ maybeSlurm $ DB.saveSlurm tx version
@@ -926,9 +926,16 @@ rtrPayloadsOf idx = mkRtrPayloads
 -- of a version. The main process has all the VRPs, the validation worker only
 -- the ones of the TAs it validates. The unique VRPs of all the TAs are what RTR
 -- serves, and the index counts the ones of every TA when it changes.
-uniqueVrpCountsState :: BucketIndex -> RtrPayloads -> IO ValidationState
-uniqueVrpCountsState idx rtrPayloads = do
-    total <- evaluate $ countUniqueVrps $ rtrPayloads ^. #uniqueVrps
+--
+-- The unique VRPs are kept in the payloads of the version for RTR and the
+-- validity API, counting them there computes them once. Without either,
+-- they're counted apart and dropped: kept, they'd take as much memory as all
+-- the VRPs of the TAs, for nothing.
+uniqueVrpCountsState :: Config -> BucketIndex -> RtrPayloads -> IO ValidationState
+uniqueVrpCountsState config idx rtrPayloads = do
+    let unique | isJust (config ^. #rtrConfig) || config ^. #withValidityApi = rtrPayloads ^. #uniqueVrps
+               | otherwise = toUniqueVrps $ allTAs $ rtrPayloads ^. #vrps
+    total <- evaluate $ countUniqueVrps unique
     pure $ mempty & typed @Metrics . #vrpCounts .~ VrpCounts {
                 totalUnique = Count (fromIntegral total),
                 perTaUnique = MonoidalMap.fromList 
