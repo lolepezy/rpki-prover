@@ -393,9 +393,9 @@ newFetcher appContext@AppContext {..} WorkflowShared { fetchers = fetchers@Fetch
     -- Ask for the TAs that use the repository to be revalidated, if what the 
     -- fetch stored changes what the last validation found (see 
     -- RPKI.Workflow.Revalidation). New manifests are compared with the manifest 
-    -- shortcuts after the fetch, i.e. as late as possible before the validation 
-    -- that uses them. The run finds the CAs that changed in the change log
-    -- (decision 6), what the fetch stored is there.
+    -- shortcuts and the buckets after the fetch, i.e. as late as possible before
+    -- the validation that uses them. The run finds the CAs that changed in the
+    -- change log (decision 6), what the fetch stored is there.
     --
     -- What the fetch stored is what the cache has with its world version, the 
     -- same for the primary repository, its fallbacks and Erik relays. Also 
@@ -407,15 +407,18 @@ newFetcher appContext@AppContext {..} WorkflowShared { fetchers = fetchers@Fetch
         let runMode   = config ^. #proverRunMode
             algorithm = config ^. #validationConfig . #validationAlgorithm
         now <- thisInstant
+        tas <- Set.fromList . IxSet.indexKeys . IxSet.getEQ url <$> readTVarIO uriByTa
         (fetchUpdates, verdicts) <- DB.roTxT database $ \tx -> do
             fetchUpdates <- DB.storedByFetch tx worldVersion
             verdicts <- case (runMode, fetchUpdates.manifests) of
-                (ServerMode, StoredManifests manifests) -> mapM (manifestVerdict tx algorithm now) manifests
-                _                                       -> pure []
+                (ServerMode, StoredManifests manifests@(_ : _)) -> do
+                    pending <- pendingChanges tx $ Set.toList tas
+                    mapM (manifestVerdict tx algorithm now (changedSinceBuckets tx pending)) manifests
+                _ ->
+                    pure []
             pure (fetchUpdates, verdicts)
 
         let decision = fetchRevalidation runMode fetchUpdates verdicts
-        tas <- Set.fromList . IxSet.indexKeys . IxSet.getEQ url <$> readTVarIO uriByTa
         unless (fetchUpdates == nothingStored && decision == NoRevalidation) $ do
             let stored = case fetchUpdates.manifests of
                     StoredManifests ms -> [i|#{length ms} new manifest(s)|]

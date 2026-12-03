@@ -5,24 +5,28 @@ import           Control.Lens
 import           Control.Monad
 
 import qualified Data.ByteString.Short            as BSS
+import           Data.Generics.Product.Typed
 import           Data.Int                         (Int64)
+import qualified Data.Map.Strict                  as Map
 
 import           Test.Tasty
 import qualified Test.Tasty.HUnit                 as HU
 
 import           RPKI.AppMonad
 import           RPKI.AppState                    (instantToVersion)
+import           RPKI.AppTypes                    (asVersion)
 import           RPKI.Config
 import           RPKI.Domain
-import           RPKI.Reporting                   (newScopes)
+import           RPKI.Reporting
 import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), toStorable)
 import           RPKI.Store.Database              (Tx (..))
 import qualified RPKI.Store.Database              as DB
-import           RPKI.Store.DatabaseSpec          (readObjectFromFile, toValidatedRpkiObject)
+import           RPKI.Store.DatabaseSpec          (readObjectFromFile, testBucket, toValidatedRpkiObject)
 import qualified RPKI.Store.SQLite                as SQLite
 import           RPKI.Store.Types
 import           RPKI.TestCommons
 import           RPKI.Time
+import           RPKI.Validation.TopDown.Bucket
 import           RPKI.Validation.Types
 import           RPKI.Workflow.Revalidation
 
@@ -32,6 +36,7 @@ revalidationSpec = testGroup "Revalidation on new manifests"
     [ HU.testCase "Compares a new manifest with the shortcut of its CA" shouldCompareWithShortcut
     , HU.testCase "Decides for a whole fetch" shouldDecideForFetch
     , HU.testCase "Tells whether a new manifest is a reason to revalidate" shouldGiveVerdicts
+    , HU.testCase "Asks the buckets whether a run would validate the CA again" shouldAskBuckets
     ]
 
 
@@ -120,7 +125,8 @@ shouldGiveVerdicts =
         taAki      <- akiOf taMft
         afrinicAki <- akiOf afrinicMft
         Just taMftMeta <- DB.roTx db $ \tx -> DB.getMftMetaByKey tx taMftKey
-        let verdict algorithm m = DB.roTx db $ \tx -> manifestVerdict tx algorithm (Now now) m
+        let verdictWith changed algorithm m = DB.roTx db $ \tx -> manifestVerdict tx algorithm (Now now) (const $ pure changed) m
+            verdict = verdictWith False
             stored key aki = NewManifest key aki (digestOf "another content")
             sameAsStored   = NewManifest taMftKey taAki taMftMeta.contentDigest
             otherAki = case otherCa of
@@ -149,6 +155,8 @@ shouldGiveVerdicts =
         saveShortcut taAki taMftKey
         verdict Incremental sameAsStored >>= HU.assertEqual
             "The same content as the shortcut of its CA" SameAsShortcut
+        verdictWith True Incremental sameAsStored >>= HU.assertEqual
+            "The same content, but a run would validate the CA again" Revalidate
         verdict Incremental (stored taMftKey taAki) >>= HU.assertEqual
             "Another content than the shortcut of its CA" Revalidate
         verdict FullEveryIteration sameAsStored >>= HU.assertEqual
@@ -165,6 +173,63 @@ shouldGiveVerdicts =
             SQLite.execute conn "UPDATE certificates SET ski = ? WHERE object_key = ?" (SKI $ unAKI taAki, otherCaKey)
         verdict Incremental (stored taMftKey taAki) >>= HU.assertEqual
             "Signed by one of the certificates with the SKI of its CA" Revalidate
+
+
+-- | Decision 6 in the fetcher: what a run would find changed, from the 
+-- changes of a CA in the log that a TA doesn't have yet and its bucket there
+shouldAskBuckets :: HU.Assertion
+shouldAskBuckets =
+    withTestContext $ \appContext -> do
+        db <- readTVarIO $ appContext ^. #database
+        let ripe  = TaName "ripe"
+            apnic = TaName "apnic"
+            withManifest b = b & #manifest ?~ BucketManifest (ObjectKey $ asKey 10) (ObjectKey $ asKey 11) 
+                                                             (digestOf "mft") (digestOf "crl")
+            ca1 = withManifest $ testBucket ripe 1 1
+            ca2 = withManifest $ testBucket ripe 2 1
+                    & #state . typed @Validations .~ mWarning (newScope "ca2") (VWarning $ ValidationE NextUpdateTimeNotSet)
+            ca3 = testBucket ripe 3 1
+            akiOf b = let SKI ki = b ^. #key . #ski in AKI ki
+            logChange b kind digest = DB.rwTx db $ \(Tx conn) -> 
+                SQLite.execute conn "INSERT INTO object_changes (aki, kind, digest) VALUES (?, ?, ?)" 
+                    (akiOf b, kind :: Int, digestOf <$> (digest :: Maybe String))
+            save version = do
+                logHead <- DB.roTx db DB.getChangeLogHead
+                bases   <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] mempty
+                void $ DB.rwTx db $ \tx -> DB.saveBuckets tx version $ 
+                    DB.prepareBucketWrites bases (Map.singleton ripe logHead) $ 
+                        Map.singleton ripe (AllBuckets [ca1, ca2, ca3], mempty)
+            changed b = DB.roTx db $ \tx -> do 
+                pending <- pendingChanges tx [ripe, apnic]
+                changedSinceBuckets tx pending (akiOf b)
+
+        changed ca1 >>= HU.assertBool "No buckets yet, a run validates the TAs whole" . not
+
+        save (asVersion 100)
+        logChange ca1 1 (Just "mft")
+        changed ca1 >>= HU.assertBool "A manifest with the digest of the bucket" . not
+
+        logChange ca1 2 (Just "another crl")
+        changed ca1 >>= HU.assertBool "A CRL that revokes other serials"
+
+        logChange ca2 1 (Just "mft")
+        changed ca2 >>= HU.assertBool "A manifest with the digest of a bucket with issues"
+
+        logChange ca3 1 (Just "mft")
+        changed ca3 >>= HU.assertBool "A bucket without a manifest"
+
+        save (asVersion 200)
+        changed ca1 >>= HU.assertBool "A run has seen those changes" . not
+
+        logChange ca1 1 (Just "another mft")
+        changed ca1 >>= HU.assertBool "A manifest with another digest"
+
+        let notInRipe = testBucket apnic 4 1
+        logChange notInRipe 1 (Just "mft")
+        changed notInRipe >>= HU.assertBool "A CA without a bucket is left to its shortcut" . not
+
+        DB.roTx db (\tx -> changedSinceBuckets tx Nothing (akiOf ca1)) >>= 
+            HU.assertBool "Too many changes, a run validates the TA whole"
 
 
 now :: Instant
