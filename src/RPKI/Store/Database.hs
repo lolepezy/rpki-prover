@@ -1406,7 +1406,7 @@ saveBuckets (Tx conn) version writes = liftIO $ do
             , ":crl_key"      := fmap (.crlKey) manifest
             , ":mft_digest"   := fmap (.mftDigest) manifest
             , ":crl_digest"   := fmap (.crlDigest) manifest
-            , ":entry"        := entryBlob
+            , ":entry"        := serialiseCompressed entry
             , ":next_change"  := let EarliestValidityChange (Instant t) = nextChange in t
             , ":object_count" := objectCount
             , ":content_hash" := contentHash
@@ -1420,12 +1420,11 @@ saveBuckets (Tx conn) version writes = liftIO $ do
             , ":pps"          := ppsBlob
             ]
 
--- | What a bucket has, as it's stored, apart from how it was built: its entry,
--- payloads, issues and publication points. Buckets with the same differ in the
--- manifest and CRL they were built from, the objects counted, when they change
+-- | What a bucket gives, as it's stored: its payloads, issues and publication
+-- points. Buckets with the same differ in how they were built: the manifest 
+-- and CRL, the way the CA was entered, the objects counted, when they change 
 -- next and the metrics.
 data BucketContent = BucketContent {
-        entryBlob :: BS.ByteString,
         roasBlob  :: Maybe BS.ByteString,
         aspasBlob :: Maybe BS.ByteString,
         splsBlob  :: Maybe BS.ByteString,
@@ -1438,7 +1437,6 @@ data BucketContent = BucketContent {
 
 bucketContent :: CaBucket -> BucketContent
 bucketContent CaBucket {..} = BucketContent {
-        entryBlob = serialiseCompressed entry,
         roasBlob  = nonEmptyBlob $ payloads ^. #roas,
         aspasBlob = nonEmptyBlob $ payloads ^. #aspas,
         splsBlob  = nonEmptyBlob $ payloads ^. #spls,
@@ -1456,11 +1454,11 @@ nonEmptyBlob a = if a == mempty then Nothing else Just $ serialiseCompressed a
 getBucketContents :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI BucketContent)
 getBucketContents (Tx conn) (TaName ta) skis = liftIO $
     fmap (Map.fromList . concat) $ forM skis $ \ski -> 
-        map (\(entryBlob, roasBlob, aspasBlob, splsBlob, bgpsBlob, gbrsBlob, stateBlob, ppsBlob) -> 
+        map (\(roasBlob, aspasBlob, splsBlob, bgpsBlob, gbrsBlob, stateBlob, ppsBlob) -> 
                 (ski, BucketContent {..})) <$> 
             query conn
                 [sql|
-                    SELECT entry, roas, aspas, spls, bgps, gbrs, state, pps FROM ca_buckets
+                    SELECT roas, aspas, spls, bgps, gbrs, state, pps FROM ca_buckets
                     WHERE ta_name = ? AND ski = ? AND valid_to IS NULL
                 |] (ta, ski)
 

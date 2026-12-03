@@ -1629,8 +1629,9 @@ shouldReadBucketContents io = do
         (Map.fromList [(ski 1, DB.bucketContent b1), (ski 2, DB.bucketContent b2)]) stored
     let rebuilt = b1 & #manifest ?~ BucketManifest (objectKey_ 7) (objectKey_ 8) (U.sha256s "m") (U.sha256s "c")
                      & #objectCount .~ 5
+                     & #entry . #viaShortcut %~ not
         objectKey_ = ObjectKey . asKey
-    HU.assertEqual "Built from another manifest, the same content" 
+    HU.assertEqual "Built from another manifest, entered another way, the same content" 
         (DB.bucketContent b1) (DB.bucketContent rebuilt)
     HU.assertBool "Other payloads, other content" $ 
         DB.bucketContent b1 /= DB.bucketContent (b1 & #payloads .~ (b2 ^. #payloads))

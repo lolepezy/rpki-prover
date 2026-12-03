@@ -765,10 +765,12 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
             , maybe False (^. #validatedWhole) $ Map.lookup ta results
             , Just dirty <- [Map.lookup ta asked]
             , Just base  <- [Map.lookup ta bucketBases] ]
-    -- Of those, the ones with other payloads, issues, publication points or 
-    -- entry. The others are built from another manifest or CRL with the same
-    -- objects, which isn't a reason for a partial run to validate a CA again
-    -- (decision 6); such a bucket is due when its manifest expires.
+    -- Of those, the ones with other payloads, issues or publication points. 
+    -- The others are built from another manifest or CRL with the same 
+    -- objects, which isn't a reason for a partial run to validate a CA again 
+    -- (decision 6), such a bucket is due when its manifest expires; or the CA
+    -- was entered another way, e.g. from its shortcut a run after its parent
+    -- had a new manifest, which the next run that validates the parent sees.
     unasked <- fmap Map.fromList $ forM (Map.toList unaskedAll) $ \(ta, (ks, w)) -> do
         stored <- if Set.null ks then pure mempty 
                     else DB.roTxT database $ \tx -> DB.getBucketContents tx ta $ Set.toList ks
@@ -780,8 +782,8 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
                              [i|in the log or in the validity of objects asked for, e.g. #{take 5 $ Set.toList changedContent}.|]
         let builtAnew = Set.size ks - Set.size changedContent
         when (builtAnew > 0) $
-            logDebug logger $ [i|The run of all of #{ta} built #{builtAnew} bucket(s) from another manifest or CRL |] <>
-                              [i|with the same objects.|]
+            logDebug logger $ [i|The run of all of #{ta} built #{builtAnew} bucket(s) anew with what they had, |] <>
+                              [i|from another manifest or CRL or entering the CA another way.|]
         pure (ta, changedContent)
 
     -- The validations of the TAs, their payloads are in the buckets
