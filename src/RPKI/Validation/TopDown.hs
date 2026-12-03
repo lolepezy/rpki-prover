@@ -1095,7 +1095,12 @@ manifestFullValidation
     let uniqueFocusOn = case mftLocations of
             Just ls -> vUniqueFocusOn LocationFocus (getURL $ pickLocation ls)
             Nothing -> vUniqueFocusOn HashFocus (getHash mft)
-    uniqueFocusOn
+    -- The focus of the manifest is only around the checks of the manifest and
+    -- its CRL, the children are validated in the scope of the CA, as they are
+    -- when they're collected from the shortcut (decision 7). Otherwise what is
+    -- under the CA would be reported, and the entries of its children stored,
+    -- one way when the CA has a new manifest and another way when it hasn't.
+    join $ uniqueFocusOn
         doValidate
         (vError $ CircularReference $ KeyIdentity mftKey)
   where
@@ -1182,6 +1187,11 @@ manifestFullValidation
                 forM_ (newChildren <> overlappingChildren0) $
                     \(T3 _ _ k) -> markAsUsed topDownContext k
 
+        -- A manifest accepted with warnings gets a shortcut as well, shortcuts
+        -- describe the tree as it was validated. It's marked, so that it's
+        -- validated in full every time and the warnings are reported every time.
+        hasIssues <- not . Set.null <$> thisScopeIssues
+
         let processChildren = do
                 -- Here we have the payloads for the fully validated MFT children
                 -- and the shortcut objects for these children
@@ -1200,11 +1210,6 @@ manifestFullValidation
                     -- the previous valid manifest will not work, since there are no
                     -- shortcuts of previous manifests to fall back to.
                     Incremental -> do
-                        -- A manifest accepted with warnings gets a shortcut as well,
-                        -- shortcuts describe the tree as it was validated. It's
-                        -- marked, so that it's validated in full every time and the
-                        -- warnings are reported every time.
-                        hasIssues <- not . Set.null <$> thisScopeIssues
                         let aki = toAKI $ getSKI fullCa
                         let nextMftShortcut = makeMftShortcut mftKey validMft newEntries keyedValidCrl hasIssues
 
@@ -1227,7 +1232,7 @@ manifestFullValidation
 
                 pure $! overlappingChildren
 
-        processChildren `recover` markAllEntriesAsUsed
+        pure $ processChildren `recover` markAllEntriesAsUsed
 
 
 findAndValidateCrl :: ValidatorIO es =>
