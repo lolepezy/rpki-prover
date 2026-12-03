@@ -459,6 +459,16 @@ adjustConfig config = config
         -- we still want some correctness here, so the "short" one should be shorter
         & #shortLivedCacheLifeTime %~ (`min` (config ^. #longLivedCacheLifeTime))
 
+-- | Never partial (PER-CA-REVALIDATION.md, §3.4): in the one-off mode, 
+-- without shortcuts to skip CAs with, or when it's switched off.
+partialValidationAllowed :: Config -> Bool
+partialValidationAllowed config = 
+    config ^. typed @ValidationConfig . #partialValidation
+    && config ^. typed @ValidationConfig . #validationAlgorithm == Incremental
+    && case config ^. #proverRunMode of
+        ServerMode   -> True
+        OneOffMode _ -> False
+
 defaultsLogLevel :: LogLevel
 defaultsLogLevel = InfoL
 

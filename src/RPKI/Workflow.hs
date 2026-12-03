@@ -166,15 +166,6 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
     revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval
 
-    -- Never partial (§3.4): in the one-off mode, without shortcuts to skip 
-    -- CAs with, or when it's switched off
-    partialAllowed = 
-        config ^. typed @ValidationConfig . #partialValidation
-        && config ^. typed @ValidationConfig . #validationAlgorithm == Incremental
-        && case config ^. #proverRunMode of
-            ServerMode   -> True
-            OneOffMode _ -> False
-
     checkpointPeriodically = forever $ do 
         threadDelay $ toMicroseconds $ config ^. typed @StorageConfig . #walCheckpointInterval
         checkpointDatabase appContext
@@ -191,7 +182,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
             (talsToValidate, requested) <- waitForTasToValidate            
             latestVersion  <- DB.roTxT database DB.getLatestVersion
             worldVersion   <- newWorldVersionAfter latestVersion
-            let requests | partialAllowed = requested
+            let requests | partialValidationAllowed config = requested
                          | otherwise      = ValidateWhole <$ requested
             validated      <- validateTAs workflowShared worldVersion talsToValidate requests
 
