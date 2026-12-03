@@ -162,6 +162,7 @@ common shared
     , wai
     , wai-extra
     , warp
+    , zlib
     , xeno
 
 library

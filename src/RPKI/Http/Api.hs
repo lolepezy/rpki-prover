@@ -124,8 +124,11 @@ data HttpApi route = HttpApi {
         api           :: route :- "api" :> ToServant API AsApi,
         metrics       :: route :- "metrics" :> Get '[PlainText] Text,
         staticContent :: route :- "static" :> Raw,
-        ui            :: route :- Get '[HTML] Html,
-        swagger       :: route :- SwaggerSchemaUI "swagger-ui" "swagger.json"
+        swagger       :: route :- SwaggerSchemaUI "swagger-ui" "swagger.json",
+        -- The main page, pre-rendered and gzipped (`RPKI.AppState.renderedMainPage`).
+        -- It takes every path, so it comes last and answers 404 for any 
+        -- other than the root.
+        ui            :: route :- Raw
     }
     deriving (Generic)
 

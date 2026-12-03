@@ -9,6 +9,7 @@ import           Control.DeepSeq
 import           Control.Lens hiding (filtered)
 import           Control.Monad (join)
 import           Data.Maybe (fromMaybe)
+import qualified Data.ByteString.Lazy             as LBS
 
 import           Data.Foldable                    (toList)
 import           Data.Set                         (Set)
@@ -96,7 +97,11 @@ data AppState = AppState {
         -- What RTR serves of the buckets of the CAs, see 'RPKI.BucketIndex'.
         -- Loading it at start-up and bringing it up to date after a validation
         -- happen one at a time (C2).
-        bucketIndex :: MVar BucketIndex
+        bucketIndex :: MVar BucketIndex,
+
+        -- The main page of the UI of the latest version, rendered when the
+        -- version is published and kept gzipped, so that it's served at once
+        renderedMainPage :: TVar (Maybe RenderedPage)
         
     } deriving stock (Generic)
 
@@ -205,6 +210,12 @@ erikRelayHealthDetails AppState {..} configured = liftIO $ do
          | relay <- configured
          , let h = fromMaybe newRelayHealth $ Map.lookup relay health ]
 
+data RenderedPage = RenderedPage {
+        version :: WorldVersion,
+        gzipped :: LBS.ByteString
+    }
+    deriving stock (Generic)
+
 newAppState :: IO AppState
 newAppState = do        
     Now now <- thisInstant
@@ -223,6 +234,7 @@ newAppState = do
         systemProblems <- newTVar mempty
         erikRelayHealth <- newTVar mempty
         workerLimits <- newTVar mempty
+        renderedMainPage <- newTVar Nothing
         let readSlurm = Nothing
         pure AppState {..}
                     

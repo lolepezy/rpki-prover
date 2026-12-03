@@ -18,9 +18,20 @@ import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
-import           Control.Exception           (evaluate)
+import           Network.Wai                 (Application, pathInfo, requestHeaders, requestMethod, responseLBS)
+import           Network.HTTP.Types          (hAcceptEncoding, hContentEncoding, hContentType, hVary,
+                                              methodGet, methodHead, status200, status404, status405)
+import qualified Codec.Compression.GZip      as GZip
+import           Control.Exception           (SomeAsyncException, SomeException, catch, evaluate, 
+                                              fromException, throwIO)
+import qualified Data.ByteString             as BS
+import qualified Data.ByteString.Lazy        as LBS
+import           Data.Foldable               (for_)
+import           Data.Traversable            (for)
+import           Text.Blaze.Html             (Html)
+import           Text.Blaze.Html.Renderer.Utf8 (renderHtml)
 
-import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
+import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes, isJust)
 import qualified Data.Set                         as Set
 import qualified Data.List                        as List
 import qualified Data.Map.Strict                  as Map
@@ -67,7 +78,7 @@ httpServer :: AppContext -> Application
 httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         api     = apiServer,
         metrics = convert <$> textualMetrics,
-        ui      = uiServer appContext,
+        ui      = Tagged $ mainPageApp appContext,
         staticContent = serveDirectoryEmbedded $(makeRelativeToProject "static" >>= embedRecursiveDir),
         swagger = swaggerSchemaUIServer swaggerDoc
     }
@@ -111,13 +122,71 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         validityBulk = getBulkPrefixValidity appContext
     }
 
-    uiServer AppContext {..} = do
-        db <- liftIO $ readTVarIO database
-        version <- liftIO $ roTx db $ \tx -> DB.getLatestVersion tx 
+
+-- | The main page as it was rendered for the latest version, or rendered now
+-- if it hasn't been yet. Sent as it's kept, gzipped, to whoever accepts that.
+mainPageApp :: AppContext -> Application
+mainPageApp appContext req respond
+    | pathInfo req `notElem` [[], [""]] = 
+        respond $ responseLBS status404 [(hContentType, "text/plain")] "Not found.\n"
+    | requestMethod req `notElem` [methodGet, methodHead] = 
+        respond $ responseLBS status405 [(hContentType, "text/plain")] "Method not allowed.\n"
+    | otherwise = do
+        page <- readTVarIO (appContext ^. #appState . #renderedMainPage) >>= \case
+                    Just page -> pure $ Just page
+                    Nothing   -> renderMainPage appContext
+        respond $ case page of
+            Nothing -> 
+                responseLBS status404 [(hContentType, "text/plain")] "No finished validations yet.\n"
+            Just RenderedPage { gzipped }
+                | acceptsGzip -> responseLBS status200 
+                                    (htmlType <> [(hContentEncoding, "gzip"), (hVary, "Accept-Encoding")]) gzipped
+                | otherwise   -> responseLBS status200 
+                                    (htmlType <> [(hVary, "Accept-Encoding")]) (GZip.decompress gzipped)
+  where
+    htmlType = [(hContentType, "text/html;charset=utf-8")]
+    acceptsGzip = maybe False ("gzip" `BS.isInfixOf`) $ lookup hAcceptEncoding $ requestHeaders req
+
+-- | Render the main page every time a version is published, so that serving
+-- it costs nothing. What else it shows, e.g. the repositories and the system,
+-- is as of when it was rendered.
+refreshMainPage :: AppContext -> IO ()
+refreshMainPage appContext@AppContext {..} = go Nothing
+  where
+    go known = do
+        version <- atomically $ maybe (waitForAnyVersion appState) (fmap fst . waitForNewVersion appState) known
+        void (renderMainPage appContext) `catch` \(e :: SomeException) -> 
+            if isJust (fromException @SomeAsyncException e) 
+                then throwIO e
+                else logError logger [i|Could not render the main page of version #{version}: #{e}|]
+        go (Just version)
+
+-- | Render the main page of the latest version and keep it, gzipped
+renderMainPage :: AppContext -> IO (Maybe RenderedPage)
+renderMainPage appContext@AppContext {..} = do
+    (page, elapsed) <- timedMS $ do
+        html <- mainPageOfLatestVersion appContext
+        for html $ \(version, h) -> do
+            let gzipped = GZip.compress $ renderHtml h
+            void $ evaluate $ LBS.length gzipped
+            pure RenderedPage {..}
+    for_ page $ \p -> do
+        atomically $ modifyTVar' (appState ^. #renderedMainPage) $ \case
+            Just kept | kept ^. #version > p ^. #version -> Just kept
+            _                                            -> Just p
+        let version = p ^. #version
+            size = LBS.length (p ^. #gzipped) `div` 1024
+        logDebug logger [i|Rendered the main page of version #{version}, #{size}KB gzipped, took #{elapsed}ms.|]
+    pure page
+
+mainPageOfLatestVersion :: AppContext -> IO (Maybe (WorldVersion, Html))
+mainPageOfLatestVersion appContext@AppContext {..} = do
+        db <- readTVarIO database
+        version <- roTx db $ \tx -> DB.getLatestVersion tx 
         case version of 
-            Nothing                      -> throwError err404 { errBody = "No finished validations yet." }
-            Just latestValidationVersion -> do                      
-                liftIO $ roTx db $ \tx -> do                    
+            Nothing                      -> pure Nothing
+            Just latestValidationVersion -> fmap (Just . (latestValidationVersion, )) $ do
+                roTx db $ \tx -> do                    
                     (commonValidations, commonMetrics, perTaOutcomes) <- 
                         DB.getValidationOutcomes tx latestValidationVersion
 

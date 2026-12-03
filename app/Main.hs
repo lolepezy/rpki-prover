@@ -310,7 +310,9 @@ runHttpApi appContext sockets = do
     let httpApiConfig = appContext ^. typed @Config . typed @HttpApiConfig
     slots <- atomically $ newTSem $ fromIntegral $ httpApiConfig ^. #maxConcurrentRequests
     let app = limitRequests slots $ httpServer appContext
-    mapConcurrently_ (\sock -> Warp.runSettingsSocket Warp.defaultSettings sock app) sockets
+    -- The main page is rendered for every version as it's published
+    withAsync (refreshMainPage appContext) $ \_ ->
+        mapConcurrently_ (\sock -> Warp.runSettingsSocket Warp.defaultSettings sock app) sockets
   where
     -- Warp has no connection limit of its own, so limit the number of requests
     -- being served at the same time and answer the rest with 503. Idle keep-alive
