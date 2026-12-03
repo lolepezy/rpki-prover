@@ -1500,20 +1500,23 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
         Just version | maybe False (version <) oldestKept -> pure Nothing
         _ -> do
             upTo <- listToMaybe . mapMaybe fromOnly <$> query_ conn "SELECT MAX(version) FROM ta_sync"
+            -- The indexes are named: going by the TA, the planner would go
+            -- through all the buckets of the TA, history too, for a few rows
             changed <- queryNamed conn
                 [sql|
                     SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps,
-                           b.pps, b.next_change, b.object_count, b.metrics FROM ca_buckets b
-                    JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                           b.pps, b.next_change, b.object_count, b.metrics 
+                    FROM ca_buckets b INDEXED BY ca_buckets_from
                     WHERE b.valid_to IS NULL AND b.valid_from > :since
+                      AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
                 |] [":since" := fromMaybe (asVersion minBound) since]
             deleted <- case since of
                 Nothing      -> pure []
                 Just version -> query conn
                     [sql|
-                        SELECT DISTINCT b.ta_name, b.ski FROM ca_buckets b
-                        JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                        SELECT DISTINCT b.ta_name, b.ski FROM ca_buckets b INDEXED BY ca_buckets_to
                         WHERE b.valid_to > ?
+                          AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
                           AND NOT EXISTS (SELECT 1 FROM ca_buckets c
                                           WHERE c.ta_name = b.ta_name AND c.ski = b.ski AND c.valid_to IS NULL)
                     |] (Only version)
@@ -1521,9 +1524,10 @@ getBucketChangesSince (Tx conn) since = liftIO $ do
                 Nothing      -> pure []
                 Just version -> query conn
                     [sql|
-                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.object_count, b.metrics FROM ca_buckets b
-                        JOIN trust_anchors ta ON ta.ta_name = b.ta_name AND ta.active = 1
+                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.object_count, b.metrics 
+                        FROM ca_buckets b INDEXED BY ca_buckets_to
                         WHERE b.valid_to > ? AND b.valid_from <= ?
+                          AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
                     |] (version, version)
             let summaryOf pps nextChange objectCount metrics = 
                     bucketSummary (deserialiseCompressed pps) 
