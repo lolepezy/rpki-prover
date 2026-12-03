@@ -204,7 +204,7 @@ executeWorkerProcess = do
                                 ValidationParams {..} -> 
                                     exec resultHandler $ do 
                                         (vs, discoveredRepositories) <- 
-                                            runValidation appContext worldVersion talsToValidate mempty
+                                            runValidation appContext worldVersion talsToValidate requests
                                         pure $ Right $ ValidationResult vs discoveredRepositories
 
                                 CacheCleanupParams {..} -> 

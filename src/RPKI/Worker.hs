@@ -54,6 +54,7 @@ import           RPKI.Util (convert, fmtEx)
 import           RPKI.Store.Base.Serialisation
 import qualified RPKI.Store.Database    as DB
 import qualified RPKI.Store.SQLite      as SQLite
+import           RPKI.Validation.TopDown.Bucket (ValidationRequest)
 import           RPKI.Meta.UniqueId
 
 
@@ -101,7 +102,9 @@ data WorkerParams = RrdpFetchParams {
             } |
             ValidationParams {
                 worldVersion   :: WorldVersion,
-                talsToValidate :: [TAL]
+                talsToValidate :: [TAL],
+                -- | How to validate them, the ones that aren't here are validated whole
+                requests       :: Map.Map TaName ValidationRequest
             } |
             CacheCleanupParams { 
                 worldVersion :: WorldVersion

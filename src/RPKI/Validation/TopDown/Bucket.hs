@@ -170,6 +170,25 @@ instance Semigroup RevalidationScope where
     SomeCas a <> SomeCas b = SomeCas (a <> b)
     _         <> _         = WholeTa
 
+-- | How a run is asked to validate a TA. The run works out the scope from it
+-- (§3.4) when it starts.
+data ValidationRequest
+    = ValidateWhole
+    -- | The CAs that changed since its buckets were saved, from the change
+    -- log, and the ones that are due (decision 6)
+    | ValidateChanged
+    -- | These CAs
+    | ValidateSome (Set SKI)
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
+-- | Two requests for a TA are one that asks for both. The changed CAs and
+-- some named ones can't be asked for together, the whole TA has both.
+instance Semigroup ValidationRequest where
+    ValidateChanged <> ValidateChanged = ValidateChanged
+    ValidateSome a  <> ValidateSome b  = ValidateSome (a <> b)
+    _               <> _               = ValidateWhole
+
 -- | A current bucket, as a run reads it at its start (§3.4, step 1)
 data StoredBucket = StoredBucket {
         certKey     :: ObjectKey,

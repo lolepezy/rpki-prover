@@ -63,7 +63,7 @@ import qualified RPKI.Store.Database               as DB
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
-import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..))
+import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..), ValidationRequest (..))
 import           RPKI.Validation.TopDown.Partial (changedKeys)
 import           RPKI.Store.Types                (ObjectChange (..))
 
@@ -361,7 +361,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         pure $ isJust result
       where
         processTALs = do
-            (z, workerVS) <- runValidationWorker worldVersion talsToValidate
+            (z, workerVS) <- runValidationWorker worldVersion talsToValidate mempty
 
             -- Workers that exceeded their limits are not about any TA, 
             -- so they go to the common validations of the version.
@@ -550,7 +550,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
     -- Workers for functionality running in separate processes.
     --     
-    runValidationWorker worldVersion talsToValidate =
+    runValidationWorker worldVersion talsToValidate requests =
         runValidatorIO (newScopes "validator") $
             runWorker appContext ValidationParams {..} Nothing
 
@@ -623,16 +623,6 @@ reReadSlurm AppContext {..} =
                     pure (vs, Nothing)
                 Right slurm ->
                     pure (vs, Just slurm)
-
--- | How a run is asked to validate a TA
-data ValidationRequest 
-    = ValidateWhole
-    -- | The CAs that changed since its buckets were saved, from the change 
-    -- log, and the ones that are due (decision 6)
-    | ValidateChanged
-    -- | These CAs
-    | ValidateSome (Set.Set SKI)
-    deriving stock (Show, Eq, Ord, Generic)
 
 -- | What a run starts from
 data RunBase = RunBase {
