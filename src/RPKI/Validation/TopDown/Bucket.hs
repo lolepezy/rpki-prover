@@ -23,7 +23,7 @@ import qualified Data.Set                         as Set
 import           Data.Tuple.Strict
 
 import           RPKI.Domain
-import           RPKI.Metrics.Metrics             (GroupedMetric (..), groupedValidationMetric)
+import           RPKI.Metrics.Metrics             (groupedValidationMetric)
 import           RPKI.Reporting
 import           RPKI.Repository
 import           RPKI.Resources.Types

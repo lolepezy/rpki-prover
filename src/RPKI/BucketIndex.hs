@@ -10,7 +10,6 @@ import           Control.Lens
 
 import           GHC.Generics
 
-import           Data.List                        (foldl')
 import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
 import           Data.Map.Monoidal.Strict         (MonoidalMap)

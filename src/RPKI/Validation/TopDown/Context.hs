@@ -20,8 +20,6 @@ import           GHC.Generics
 
 import           Data.Foldable
 import           Data.IORef
-import           Data.Map.Strict                  (Map)
-import qualified Data.Map.Strict                  as Map
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Generics.Product.Typed      (typed)
@@ -367,15 +365,15 @@ keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
           Just stored
             | stored.certKey == caShortcut.key
             , Just details <- stored.details -> do
-                parentSki <- fmap (\(T2 s _) -> s) <$> readIORef (bucket ^. #claim)
-                if details.entry /= entered parentSki
+                claimParent <- fmap (\(T2 s _) -> s) <$> readIORef (bucket ^. #claim)
+                if details.entry /= entered claimParent
                     then pure False
                     else atomically $ do
-                        visited <- readTVar visitedAkis
-                        if aki `Set.member` visited
+                        visitedNow <- readTVar visitedAkis
+                        if aki `Set.member` visitedNow
                             then pure False
                             else do
-                                writeTVar visitedAkis $! Set.insert aki visited
+                                writeTVar visitedAkis $! Set.insert aki visitedNow
                                 modifyTVar' kept $ Set.insert ski
                                 pure True
           _ -> pure False
@@ -383,9 +381,9 @@ keepUnchangedChild TopDownContext {..} caShortcut scopes = liftIO $
   where
     ski = caShortcut.ski
     aki = toAKI ski
-    entered parentSki = CaEntry {
+    entered parent = CaEntry {
             certKey           = caShortcut.key,
-            parentSki         = parentSki,
+            parentSki         = parent,
             pathDepth         = currentPathDepth,
             scopes            = scopes,
             verifiedResources = verifiedResources,

@@ -270,7 +270,7 @@ validateTA :: AppContext
             -> Set Claimant
             -> TopDownContext
             -> IO TopDownResult
-validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = do
+validateTA appContext tal scope storedClaimants topDownContext = do
     -- R5: what isn't in any bucket is of the TA
     (r, taValidations) <- runValidatorIO (taScopes taName) validateFromTAL
 
@@ -324,17 +324,17 @@ validateTA appContext@AppContext{..} tal scope storedClaimants topDownContext = 
             -- of the buckets the run validated.
             let payloads = mergedPayloads $ map (.payloads) produced
             -- What isn't in a bucket, the main process adds the buckets (§3.6)
-            outside <- atomically $ builtPPs $ topDownContext ^. #bucket
+            outsidePPs <- atomically $ builtPPs $ topDownContext ^. #bucket
             pure $ TopDownResult {
                     payloads               = payloads,
                     roas                   = payloads ^. #roas,
                     topDownValidations     = taValidations,
-                    discoveredRepositories = outside ^. #fetcheables,
-                    rsyncPublicationPoints = outside ^. #rsyncPublicationPoints,
+                    discoveredRepositories = outsidePPs ^. #fetcheables,
+                    rsyncPublicationPoints = outsidePPs ^. #rsyncPublicationPoints,
                     -- An object that's not valid yet is used once it becomes 
                     -- valid, that's as much of a change as an object that expires
                     earliestValidityChange = earliestNotValidAfter <> becomingValid (taValidations ^. typed),
-                    pendingCas             = Sum $ outside ^. #pendingCas,
+                    pendingCas             = Sum $ outsidePPs ^. #pendingCas,
                     buckets                = Just taBuckets,
                     validatedWhole         = isNothing gone,
                     ..

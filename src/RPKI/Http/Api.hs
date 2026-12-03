@@ -9,8 +9,6 @@ import           Data.String.Interpolate.IsString
 
 import           Servant.API
 import           Servant.API.Generic
-import           Servant.HTML.Blaze (HTML)
-import           Text.Blaze.Html5 (Html)
 
 import           Data.Swagger hiding (prefix)
 import           Servant
