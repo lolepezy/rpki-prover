@@ -18,7 +18,7 @@ import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
-import           Network.Wai                 (Application, pathInfo, requestHeaders, requestMethod, responseLBS)
+import           Network.Wai                 (pathInfo, requestHeaders, requestMethod, responseLBS)
 import           Network.HTTP.Types          (hAcceptEncoding, hContentEncoding, hContentType, hVary,
                                               methodGet, methodHead, status200, status404, status405)
 import qualified Codec.Compression.GZip      as GZip
@@ -126,16 +126,16 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
 -- | The main page as it was rendered for the latest version, or rendered now
 -- if it hasn't been yet. Sent as it's kept, gzipped, to whoever accepts that.
 mainPageApp :: AppContext -> Application
-mainPageApp appContext req respond
+mainPageApp appContext req send
     | pathInfo req `notElem` [[], [""]] = 
-        respond $ responseLBS status404 [(hContentType, "text/plain")] "Not found.\n"
+        send $ responseLBS status404 [(hContentType, "text/plain")] "Not found.\n"
     | requestMethod req `notElem` [methodGet, methodHead] = 
-        respond $ responseLBS status405 [(hContentType, "text/plain")] "Method not allowed.\n"
+        send $ responseLBS status405 [(hContentType, "text/plain")] "Method not allowed.\n"
     | otherwise = do
         page <- readTVarIO (appContext ^. #appState . #renderedMainPage) >>= \case
                     Just page -> pure $ Just page
                     Nothing   -> renderMainPage appContext
-        respond $ case page of
+        send $ case page of
             Nothing -> 
                 responseLBS status404 [(hContentType, "text/plain")] "No finished validations yet.\n"
             Just RenderedPage { gzipped }
