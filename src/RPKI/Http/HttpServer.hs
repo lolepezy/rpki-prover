@@ -166,7 +166,7 @@ renderMainPage :: AppContext -> IO (Maybe RenderedPage)
 renderMainPage appContext@AppContext {..} = do
     (page, elapsed) <- timedMS $ do
         html <- mainPageOfLatestVersion appContext
-        for html $ \(version, h) -> do
+        for html $ \(version, h, MetricsDto metrics) -> do
             let gzipped = GZip.compress $ renderHtml h
             void $ evaluate $ LBS.length gzipped
             pure RenderedPage {..}
@@ -179,13 +179,13 @@ renderMainPage appContext@AppContext {..} = do
         logDebug logger [i|Rendered the main page of version #{version}, #{size}KB gzipped, took #{elapsed}ms.|]
     pure page
 
-mainPageOfLatestVersion :: AppContext -> IO (Maybe (WorldVersion, Html))
+mainPageOfLatestVersion :: AppContext -> IO (Maybe (WorldVersion, Html, MetricsDto))
 mainPageOfLatestVersion appContext@AppContext {..} = do
         db <- readTVarIO database
         version <- roTx db $ \tx -> DB.getLatestVersion tx 
         case version of 
             Nothing                      -> pure Nothing
-            Just latestValidationVersion -> fmap (Just . (latestValidationVersion, )) $ do
+            Just latestValidationVersion -> fmap Just $ do
                 roTx db $ \tx -> do                    
                     (commonValidations, commonMetrics, perTaOutcomes) <- 
                         DB.getValidationOutcomes tx latestValidationVersion
@@ -211,14 +211,16 @@ mainPageOfLatestVersion appContext@AppContext {..} = do
 
                     systemInfo          <- readTVarIO $ appContext ^. #appState . #system
 
-                    pure $ mainPage
+                    pure (latestValidationVersion, 
+                          mainPage
                             latestValidationVersion
                             systemInfo
                             resolvedValidations
                             resolvedCommons
                             fetchesDtos
                             erikFetchesDtos
-                            metricsDto
+                            metricsDto,
+                          metricsDto)
 
 
 getVRPValidated :: (MonadIO m, MonadError ServerError m)
@@ -317,6 +319,7 @@ getValuesByVersion AppContext {..} version readFromState readForVersion convertT
                 Left e            -> throwError $ err400 { errBody = [i|'version' is not valid #{v}, error: #{e}|] }
                 Right worlVersion -> convertToResult =<< getByVersion worlVersion
   where
+    -- The current version is in memory, for whatever is kept there
     getLatest = do
         atomically (readFromState appState) >>= \case   
             Nothing -> 
@@ -328,6 +331,12 @@ getValuesByVersion AppContext {..} version readFromState readForVersion convertT
                 pure $ Just values
 
     getByVersion worldVersion = do        
+        current   <- liftIO $ atomically $ (,) <$> readTVar (appState ^. #world) <*> readFromState appState
+        case current of 
+            (Just world, Just values) | world == worldVersion -> pure $ Just values
+            _                                                -> getStoredVersion worldVersion
+
+    getStoredVersion worldVersion = do        
         versions <- roTxT database DB.versionsBackwards        
         case filter (worldVersion == ) versions of
             [] -> throwError $ err404 { errBody = [i|Version #{worldVersion} doesn't exist.|] }
@@ -424,7 +433,13 @@ getMetrics :: (MonadIO m, MonadError ServerError m) =>
         -> m MetricsDto
 getMetrics appContext versionText = 
     getValuesByVersion appContext versionText
-        (\_ -> pure Nothing) 
+        -- What the main page was rendered with, if it's of the current version
+        (\appState -> do 
+            world <- readTVar $ appState ^. #world
+            page  <- readTVar $ appState ^. #renderedMainPage
+            pure $ case page of
+                Just RenderedPage { version, metrics } | Just version == world -> Just $ MetricsDto metrics
+                _                                                           -> Nothing)
         (\tx version -> 
             fmap Just $ toMetricsDto <$> 
                             DB.getCommonMetrics tx version <*> 

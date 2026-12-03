@@ -31,6 +31,7 @@ import           RPKI.Repository
 import           RPKI.Reporting
 import           RPKI.Time
 import           Data.Hourglass (Seconds(..))
+import           RPKI.Metrics.Metrics (GroupedMetric)
 import           RPKI.Metrics.System
 import           RPKI.RTR.Types
 import           RPKI.RTR.UniqueVrps
@@ -100,7 +101,8 @@ data AppState = AppState {
         bucketIndex :: MVar BucketIndex,
 
         -- The main page of the UI of the latest version, rendered when the
-        -- version is published and kept gzipped, so that it's served at once
+        -- version is published and kept gzipped, so that it's served at once,
+        -- and the metrics of the version that it shows
         renderedMainPage :: TVar (Maybe RenderedPage)
         
     } deriving stock (Generic)
@@ -212,7 +214,9 @@ erikRelayHealthDetails AppState {..} configured = liftIO $ do
 
 data RenderedPage = RenderedPage {
         version :: WorldVersion,
-        gzipped :: LBS.ByteString
+        gzipped :: LBS.ByteString,
+        -- | What /api/metrics gives for the version
+        metrics :: GroupedMetric ValidationMetric
     }
     deriving stock (Generic)
 
