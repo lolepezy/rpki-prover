@@ -51,7 +51,6 @@ import           RPKI.Validation.ObjectValidation (prevalidateObject, validateBg
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown
                 ( TroubledChildLoadPath (..)
-                , becomingValid
                 , RunKind (..)
                 , resolveTroubledChildByKey
                 , signedByCa
@@ -59,7 +58,6 @@ import           RPKI.Validation.TopDown
                 , validateManifests
                 , validatePartially
                 , validateRounds
-                , RunOutcome (..)
                 )
 import           RPKI.Validation.TopDown.Bucket
 import           RPKI.Validation.TopDown.Partial
@@ -319,7 +317,6 @@ shouldBoundManifestValidityByUpdateTimes = do
 shouldFindWhenObjectsBecomeValid :: HU.Assertion
 shouldFindWhenObjectsBecomeValid = do
     let atHour hours = Instant (hours * 3600 * nanosPerSecond)
-        now = atHour 100
         issuesOf = Validations . Map.fromList
         manifest = (newScope "manifest", Set.fromList [
                         VWarn $ VWarning $ ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 103) ])
@@ -684,26 +681,26 @@ shouldKeepCaInItsOwnBucket =
             warnings b = [ e | Validations vs <- [b ^. #state . #validations], 
                                VWarn (VWarning (ValidationE e)) <- concatMap Set.toList (Map.elems vs) ]
         case (bucketOf rootSki, bucketOf childSki) of
-            ([rootBucket], [childBucket]) -> do
-                HU.assertEqual "The ROA of the root" [rootRoa] (roasOf rootBucket)
-                HU.assertEqual "The ROA of the child" [childRoa] (roasOf childBucket)
-                HU.assertEqual "The child is under the root" (Just rootSki) (childBucket ^. #entry . #parentSki)
-                HU.assertEqual "Claimed by its certificate" childKey (childBucket ^. #entry . #certKey)
-                HU.assertEqual "The root has no parent" Nothing (rootBucket ^. #entry . #parentSki)
-                HU.assertEqual "Claimed by the root certificate" rootKey (rootBucket ^. #entry . #certKey)
-                HU.assertEqual "What the root reported" [NoMFTButCachedMft (toAKI rootSki)] (warnings rootBucket)
-                HU.assertEqual "What the child reported" [NoMFTButCachedMft (toAKI childSki)] (warnings childBucket)
+            ([rootB], [childB]) -> do
+                HU.assertEqual "The ROA of the root" [rootRoa] (roasOf rootB)
+                HU.assertEqual "The ROA of the child" [childRoa] (roasOf childB)
+                HU.assertEqual "The child is under the root" (Just rootSki) (childB ^. #entry . #parentSki)
+                HU.assertEqual "Claimed by its certificate" childKey (childB ^. #entry . #certKey)
+                HU.assertEqual "The root has no parent" Nothing (rootB ^. #entry . #parentSki)
+                HU.assertEqual "Claimed by the root certificate" rootKey (rootB ^. #entry . #certKey)
+                HU.assertEqual "What the root reported" [NoMFTButCachedMft (toAKI rootSki)] (warnings rootB)
+                HU.assertEqual "What the child reported" [NoMFTButCachedMft (toAKI childSki)] (warnings childB)
                 HU.assertEqual "The manifest of the child's shortcut"
                     (Just $ BucketManifest childMftKey childCrlKey (testHash "digest") (testHash "crl")) 
-                    (childBucket ^. #manifest)
+                    (childB ^. #manifest)
                 -- Every new manifest of the root would change it otherwise
-                let Scopes { validationScope = Scope childScope } = childBucket ^. #entry . #scopes
+                let Scopes { validationScope = Scope childScope } = childB ^. #entry . #scopes
                 HU.assertBool "The child is entered in the scope of the root, not of its manifest"
                     (ObjectFocus rootMftKey `notElem` childScope)
-                HU.assertEqual "The pending CA is in its parent's bucket" 1 (rootBucket ^. #pps . #pendingCas)
+                HU.assertEqual "The pending CA is in its parent's bucket" 1 (rootB ^. #pps . #pendingCas)
                 HU.assertEqual "With its publication point" 
-                    True (pendingPP `elem` MonoidalMap.keys (unFetcheables $ rootBucket ^. #pps . #fetcheables))
-                HU.assertEqual "The child isn't pending" 0 (childBucket ^. #pps . #pendingCas)
+                    True (pendingPP `elem` MonoidalMap.keys (unFetcheables $ rootB ^. #pps . #fetcheables))
+                HU.assertEqual "The child isn't pending" 0 (childB ^. #pps . #pendingCas)
             other -> HU.assertFailure $ "Expected one bucket for the root and one for the child, got " <> show (length buckets)
                                     <> ": " <> show (bimap length length other)
         HU.assertEqual "There's no bucket of the pending CA" 2 (length buckets)
@@ -829,8 +826,8 @@ shouldLogStoredObjects =
             forM_ [mft, cert, mft] $ \ro -> 
                 DB.insertPreparedObject tx (DB.prepareObject $ toStorableObject $ Compressed $ WellStructuredRO ro) 
                     (instantToVersion fixtureTime)
-        after   <- DB.roTx db DB.getChangeLogHead
-        changes <- DB.roTx db $ \tx -> DB.getObjectChanges tx before after
+        headAfter <- DB.roTx db DB.getChangeLogHead
+        changes   <- DB.roTx db $ \tx -> DB.getObjectChanges tx before headAfter
         case (mft, map snd changes) of
             (MftRO m, [ObjectChange mftAki (ManifestDigest digest), ObjectChange certAki AnyChange]) -> do
                 HU.assertEqual "The AKI of the manifest" (getAKI mft) (Just mftAki)
@@ -1063,12 +1060,12 @@ fullRunOfTree appContext tree = do
                 DB.prepareBucketWrites bases mempty $ Map.singleton ta (AllBuckets buckets, mempty)
     -- All of them, the way a partial run reads them
     DB.roTx db $ \tx -> do 
-        let under parent = do 
-                children <- DB.getStoredChildren tx ta parent
-                (children <>) . mconcat <$> mapM under (Map.keys children)
+        let subtree parent = do 
+                kids <- DB.getStoredChildren tx ta parent
+                (kids <>) . mconcat <$> mapM subtree (Map.keys kids)
         DB.getRootBucket tx ta >>= \case
             Nothing          -> pure mempty
-            Just (ski, root) -> Map.insert ski root <$> under ski
+            Just (ski, root) -> Map.insert ski root <$> subtree ski
 
 -- | A partial run of the tree with these buckets stored
 partialRunOfTree :: AppContext -> BucketTree -> Instant -> Map.Map SKI StoredBucket -> Set.Set SKI
