@@ -12,6 +12,7 @@ import           Data.Generics.Product.Typed
 import qualified Data.ByteString                   as BS
 import qualified Data.List                         as List
 import qualified Data.List.NonEmpty                as NonEmpty
+import qualified Data.Set.NonEmpty                 as NESet
 import           Data.Maybe                        (catMaybes, fromJust, isJust, isNothing)
 import qualified Data.Map.Strict                   as Map
 import qualified Data.Set                          as Set
@@ -74,6 +75,7 @@ objectStoreGroup :: TestTree
 objectStoreGroup = testGroup "Object storage test"
     [ dbTestCase "Should order manifests according to their dates" shouldOrderManifests
     , dbTestCase "Should store the content digest of a manifest" shouldStoreManifestContentDigest
+    , dbTestCase "Should pick the locations of many objects as of one of them" shouldPickLocationsOfManyObjects
     , dbTestCase "Should tell what a fetch stored" shouldTellWhatAFetchStored
     , dbTestCase "Should tell whether the objects a manifest lists are stored" shouldTellManifestObjectsStored
     , dbTestCase "Should order manifests by thisTime, not by manifest_number"
@@ -407,6 +409,30 @@ shouldExpireSupersededObjectUrls io = do
     multi <- roTx db $ \tx -> DB.getMultiLocationShortcutChildren tx
     HU.assertEqual "Only the dual-homed object should still look multi-located"
         (Set.singleton dualHomedKey) multi
+
+
+-- | /api/vrps.csvext reads the locations of all ROAs in batches, and keeps the 
+-- one `pickLocation` would pick of every object
+shouldPickLocationsOfManyObjects :: IO DB -> HU.Assertion
+shouldPickLocationsOfManyObjects io = do
+    db <- io
+    Now now <- thisInstant
+    let version = instantToVersion now
+    objects <- distinctObjects 40
+    keys    <- mapM (\o -> storeAt db o version) objects
+    urls :: [RpkiURL] <- List.nub <$> replicateM 200 (QC.generate QC.arbitrary)
+    -- None, one or several locations, RRDP and rsync ones among them
+    rwTx db $ \tx -> forM_ (zip3 keys (cycle [0, 1, 2, 3 :: Int]) (List.tails urls)) $ \(k, n, us) ->
+        forM_ (take n us) $ \u -> DB.linkObjectToUrl tx u k version
+    locations <- roTx db $ \tx -> fmap (Map.fromList . catMaybes) $ forM keys $ \k -> 
+                    fmap (k, ) <$> DB.getLocationsByKey tx k
+    picked <- roTx db $ \tx -> DB.getPickedLocations tx keys
+    HU.assertEqual "The same locations as one by one" (Map.map pickLocation locations) picked
+    let several = [ NonEmpty.toList $ NESet.toList $ unLocations ls 
+                  | ls <- Map.elems locations, NESet.size (unLocations ls) > 1 ]
+        isRrdp = \case RrdpU _ -> True; RsyncU _ -> False
+    HU.assertBool "Some with several locations, RRDP and rsync ones" $ 
+        any (\us -> any isRrdp us && not (all isRrdp us)) several
 
 
 -- | A TAL legitimately lists the same certificate at several URLs, so a TA

@@ -18,6 +18,7 @@ import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
+import           Control.Exception           (evaluate)
 
 import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
 import qualified Data.Set                         as Set
@@ -207,20 +208,21 @@ getRoasValidatedRaw :: (MonadIO m, MonadError ServerError m)
 getRoasValidatedRaw appContext version =     
     getValuesByVersion appContext version  
         (\_ -> pure Nothing)
-        getRoaDtos (pure . vrpExtDtosToCSV . fromMaybe [])
+        getRoas (pure . roasToCSV . fromMaybe [])
   where
-    getRoaDtos tx version_ = do  
-        roas <- DB.getRoas tx version_
-        fmap (Just . mconcat . mconcat) $ 
-            forM (perTA roas) $ \(taName, Roas r) -> 
-                forM (MonoidalMap.toList r) $ \(roaKey, roaPayload) ->                             
-                    DB.getLocationsByKey tx roaKey >>= \case 
-                        Nothing   -> pure []
-                        Just locs -> do 
-                            let uri = toText $ pickLocation locs
-                            pure $! [ VrpExtDto { vrp = toVrpDto vrp taName, .. }
-                                    | vrp <- roaPayloadToVrps roaPayload
-                                    ]
+    -- A ROA without a location isn't written, as before
+    getRoas tx version_ = do  
+        (roas, roasMs) <- timedMS $ do 
+            roas <- map (\(taName, Roas r) -> (taName, r)) . perTA <$> DB.getRoas tx version_
+            roas <$ evaluate (sum $ map (MonoidalMap.size . snd) roas)
+        (locations, locationsMs) <- timedMS $ do 
+            locations <- DB.getPickedLocations tx [ roaKey | (_, r) <- roas, roaKey <- MonoidalMap.keys r ]
+            locations <$ evaluate (Map.size locations)
+        logDebug (appContext ^. #logger) [i|vrps.csvext: ROAs read in #{roasMs}ms, their locations in #{locationsMs}ms.|]
+        pure $ Just [ (taName, toText location, roaPayloadToVrps roaPayload)
+                    | (taName, r) <- roas
+                    , (roaKey, roaPayload) <- MonoidalMap.toList r
+                    , Just location <- [Map.lookup roaKey locations] ]
 
 asMaybe :: (Eq a, Monoid a) => a -> Maybe a
 asMaybe a = if mempty == a then Nothing else Just a

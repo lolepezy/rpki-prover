@@ -21,7 +21,7 @@ module RPKI.Store.Database (
     getMultiLocationShortcutChildren,
     getByUri, getKeysByUri,
     getObjectByKey, getLocatedByKey,
-    getLocationsByKey, getHashByKey,
+    getLocationsByKey, getPickedLocations, getHashByKey,
     saveObject, saveStorableObject, prepareObject, prepareLifecycle, insertPreparedObject,
     getObjectMeta, linkObjectToUrl,
     hashExists, existingHashes, manifestObjectsStored, storedByFetch, getObjectsByHashes,
@@ -372,6 +372,24 @@ getLocationsByKey (Tx conn) k = liftIO $ do
     pure $ case urls of
         [] -> Nothing
         us -> Locations <$> toNESet us
+
+-- | The location that 'pickLocation' picks for each of many objects. One 
+-- query for every object, and the set of its locations, are what take most 
+-- of the time for hundreds of thousands of them, so they're read in batches
+-- and only the picked one is kept.
+getPickedLocations :: MonadIO m => Tx mode -> [ObjectKey] -> m (Map.Map ObjectKey RpkiURL)
+getPickedLocations (Tx conn) keys = liftIO $
+    foldM pickIn mempty (inClauseBatches keys)
+  where
+    pickIn picked (placeholders, params) = do
+        rows <- queryNamed conn
+            (fromString $ Text.unpack $
+                "SELECT ou.object_key, u.url FROM object_urls ou JOIN urls u USING(url_key) \
+                \WHERE ou.object_key IN (" <> placeholders <> ")")
+            params
+        pure $! List.foldl' (\m (k, url) -> Map.insertWith earlier k (deserialiseField url) m) picked rows
+
+    earlier new old = if rrdpFirst new old == LT then new else old
 
 saveObject :: MonadIO m
            => Tx 'RW

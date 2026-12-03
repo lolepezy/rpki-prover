@@ -1211,11 +1211,16 @@ neSetToList :: NESet a -> [a]
 neSetToList = NonEmpty.toList . NESet.toList
 
 sortRrdpFirst :: [RpkiURL] -> [RpkiURL]
-sortRrdpFirst = List.sortBy $ \u1 u2 -> 
+sortRrdpFirst = List.sortBy rrdpFirst
+
+-- | RRDP before rsync, otherwise as they're ordered. 'pickLocation' picks the
+-- first location in this order.
+rrdpFirst :: RpkiURL -> RpkiURL -> Ordering
+rrdpFirst u1 u2 = 
     case (u1, u2) of 
         (RrdpU _, RsyncU _) -> LT
         (RsyncU _, RrdpU _) -> GT
-        (r1, r2)            -> compare r1 r2        
+        (r1, r2)            -> compare r1 r2
 
 sortRrdpFirstNE :: NonEmpty.NonEmpty RpkiURL -> NonEmpty.NonEmpty RpkiURL
 sortRrdpFirstNE = NonEmpty.fromList . sortRrdpFirst . NonEmpty.toList

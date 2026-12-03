@@ -118,14 +118,18 @@ vrpsToCSV vrpsPerTa =
     perTa (TaName ta, vrps) =
         csvRows (BB.byteString $ C.concat [C.singleton ',', TE.encodeUtf8 ta, C.singleton '\n']) vrps
 
-vrpExtDtosToCSV :: [VrpExtDto] -> RawCSV
-vrpExtDtosToCSV vrpDtos =
+-- | The VRPs of every ROA with the URI of the ROA and its TA. The URI and the
+-- TA are encoded once for a ROA, not for every one of its VRPs.
+roasToCSV :: [(TaName, Text, [Vrp])] -> RawCSV
+roasToCSV roas =
     rawCSV
         (str "URI,ASN,IP Prefix,Max Length,Trust Anchor\n")
-        (mconcat $ map toBS vrpDtos)
+        (foldMap perRoa roas)
   where
-    toBS VrpExtDto { vrp = VrpDto {..}, .. } =
-        text uri <> ch ',' <> vrpCsv (Vrp asn prefix maxLength) <> ch ',' <> text ta <> ch '\n'
+    perRoa (TaName ta, uri, vrps) = let
+            rowStart = BB.byteString $ C.concat [TE.encodeUtf8 uri, C.singleton ',']
+            rowEnd   = BB.byteString $ C.concat [C.singleton ',', TE.encodeUtf8 ta, C.singleton '\n']
+        in foldMap (\vrp -> rowStart <> vrpCsv vrp <> rowEnd) vrps
 
 
 -- | In the same order as 'toVrpMinimalDtos', straight from the packed form.
