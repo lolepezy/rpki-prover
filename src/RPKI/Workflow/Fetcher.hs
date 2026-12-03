@@ -54,6 +54,7 @@ import           RPKI.Util
 import           RPKI.Worker
 import           RPKI.Workflow.Revalidation
 import           RPKI.Workflow.Shared
+import           RPKI.Validation.TopDown.Bucket  (ValidationRequest (..))
 import           RPKI.Workflow.Task
 
 import           UnliftIO                        (pooledForConcurrentlyN)
@@ -393,7 +394,8 @@ newFetcher appContext@AppContext {..} WorkflowShared { fetchers = fetchers@Fetch
     -- fetch stored changes what the last validation found (see 
     -- RPKI.Workflow.Revalidation). New manifests are compared with the manifest 
     -- shortcuts after the fetch, i.e. as late as possible before the validation 
-    -- that uses them.
+    -- that uses them. The run finds the CAs that changed in the change log
+    -- (decision 6), what the fetch stored is there.
     --
     -- What the fetch stored is what the cache has with its world version, the 
     -- same for the primary repository, its fallbacks and Erik relays. Also 
@@ -426,4 +428,4 @@ newFetcher appContext@AppContext {..} WorkflowShared { fetchers = fetchers@Fetch
                               [i|#{count UnknownCa} of CAs with no certificate, |] <>
                               [i|decision: #{decision}, TAs: #{Set.toList tas}.|]
         when (decision == RevalidateNow) $
-            requestRevalidation tasToValidate tas
+            requestRevalidation tasToValidate $ Map.fromSet (const ValidateChanged) tas

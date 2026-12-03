@@ -26,6 +26,7 @@ import           RPKI.Logging
 import           RPKI.Metrics.Prometheus
 import           RPKI.TAL
 import           RPKI.Time
+import           RPKI.Validation.TopDown.Bucket  (ValidationRequest (..))
 import           RPKI.Workflow.Task
 
 
@@ -43,9 +44,9 @@ data WorkflowShared = WorkflowShared {
         -- Looping fetcher threads
         lastFqdnFetch :: TVar (Map FQDN Instant),
 
-        -- TAs that need to be revalidated because repositories 
-        -- associated with these TAs have been fetched.
-        tasToValidate :: TVar (Set TaName),
+        -- TAs to validate on the next round, and how: e.g. the CAs that 
+        -- changed because repositories they use have been fetched.
+        tasToValidate :: TVar (Map TaName ValidationRequest),
 
         -- When each TA is to be revalidated at the latest (see `revalidateWhenDue`)
         nextValidation :: TVar (Map TaName Due),
@@ -85,10 +86,11 @@ withWorkflowShared AppContext {..} prometheusMetrics tals f = do
 -- | Ask the validation loop to (re)validate these TAs on its next round. 
 -- This is the one signal the whole triggered-validation design turns on: 
 -- fetches that found updates, TA certificates that changed and objects 
--- that expire or become valid all end up here.
-requestRevalidation :: MonadIO m => TVar (Set TaName) -> Set TaName -> m ()
-requestRevalidation tasToValidate tas =
-    liftIO $ atomically $ modifyTVar' tasToValidate (<> tas)
+-- that expire or become valid all end up here. A TA asked for twice is
+-- validated as both ask.
+requestRevalidation :: MonadIO m => TVar (Map TaName ValidationRequest) -> Map TaName ValidationRequest -> m ()
+requestRevalidation tasToValidate requests =
+    liftIO $ atomically $ modifyTVar' tasToValidate (Map.unionWith (<>) requests)
 
 
 -- | When a TA is to be revalidated at the latest, unless something asks for 
@@ -127,7 +129,7 @@ dueAfterValidation interval validatedAt (EarliestValidityChange change)
 revalidateWhenDue :: AppLogger
                   -> Seconds
                   -> TVar (Map TaName Due)
-                  -> TVar (Set TaName)
+                  -> TVar (Map TaName ValidationRequest)
                   -> IO ()
 revalidateWhenDue logger interval nextValidation tasToValidate = forever $ do
     Now now <- thisInstant
@@ -142,7 +144,11 @@ revalidateWhenDue logger interval nextValidation tasToValidate = forever $ do
             logDebug logger [i|An object of #{taName} expired or became valid at #{moment}, will revalidate it.|]
         (taName, Periodic moment) ->
             logDebug logger [i|#{taName} was due for its periodic revalidation at #{moment}, will revalidate it.|]
-    requestRevalidation tasToValidate $ Map.keysSet due
+    -- The CAs whose objects expire or become valid are due (decision 6), the
+    -- periodic validation is of the whole TA
+    requestRevalidation tasToValidate $ flip fmap due $ \case
+        ValidityChange _ -> ValidateChanged
+        Periodic _       -> ValidateWhole
 
     -- Until the first of the moments, or until the moments change. It doesn't
     -- sleep for longer than an hour, the clock can jump or the machine sleep.

@@ -9,8 +9,6 @@ import           Control.Monad
 
 import           Data.Map.Strict          (Map)
 import qualified Data.Map.Strict          as Map
-import           Data.Set                 (Set)
-import qualified Data.Set                 as Set
 
 import           Data.Hourglass           (Seconds)
 
@@ -20,6 +18,7 @@ import qualified Test.Tasty.HUnit         as HU
 import           RPKI.Domain
 import           RPKI.Logging
 import           RPKI.Time
+import           RPKI.Validation.TopDown.Bucket (ValidationRequest (..))
 import           RPKI.Workflow.Shared
 
 
@@ -44,6 +43,8 @@ shouldRevalidateOnExpiry = withDueLoop 3600 $ \nextValidation tasToValidate -> d
 
     revalidated <- revalidatedWithin 3_000_000 tasToValidate ripe
     HU.assertBool "After the object expired" revalidated
+    requested <- Map.lookup ripe <$> readTVarIO tasToValidate
+    HU.assertEqual "The CAs that changed" (Just ValidateChanged) requested
 
     left <- readTVarIO nextValidation
     HU.assertBool "The TA is due again an interval later" $
@@ -93,6 +94,8 @@ shouldRevalidatePeriodically = withDueLoop 1 $ \nextValidation tasToValidate -> 
 
     again <- revalidatedWithin 2_500_000 tasToValidate ripe
     HU.assertBool "Again an interval later" again
+    requested <- Map.lookup ripe <$> readTVarIO tasToValidate
+    HU.assertEqual "The whole TA" (Just ValidateWhole) requested
 
 
 shouldBeDueAfterValidation :: HU.Assertion
@@ -112,7 +115,7 @@ shouldBeDueAfterValidation = do
 
 -- The loop running, with the moments it waits for 
 -- and the TAs it asks to revalidate.
-withDueLoop :: Seconds -> (TVar (Map TaName Due) -> TVar (Set TaName) -> IO a) -> IO a
+withDueLoop :: Seconds -> (TVar (Map TaName Due) -> TVar (Map TaName ValidationRequest) -> IO a) -> IO a
 withDueLoop interval f =
     withLogger (newLogConfig ErrorL MainLog) $ \logger -> do
         nextValidation <- newTVarIO mempty
@@ -126,11 +129,11 @@ inSeconds seconds = do
     pure $ momentAfter now seconds
 
 -- Whether the TA is asked to be revalidated within the time
-revalidatedWithin :: Int -> TVar (Set TaName) -> TaName -> IO Bool
+revalidatedWithin :: Int -> TVar (Map TaName ValidationRequest) -> TaName -> IO Bool
 revalidatedWithin microseconds tasToValidate taName = do
     timeIsUp <- registerDelay microseconds
     atomically $ do
-        requested <- Set.member taName <$> readTVar tasToValidate
+        requested <- Map.member taName <$> readTVar tasToValidate
         up        <- readTVar timeIsUp
         unless (requested || up) retry
         pure requested

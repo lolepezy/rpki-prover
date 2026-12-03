@@ -100,6 +100,12 @@ import qualified UnliftIO.Exception              as UIO
     - A TA is also revalidated right after the first object of its validated
       tree expires or becomes valid.
 
+    - Such a validation is of the CAs that changed, as the change log and the
+      validity of the objects in their buckets tell (PER-CA-REVALIDATION.md). 
+      A TA is validated whole on its first run, when its certificate changes, 
+      every revalidationInterval, after a run that failed and when partial 
+      validation is off.
+
     - A TA is validated not more often than every minimalRevalidationInterval.
     
     - Fetches must always happen atomically, including snapshot fetches
@@ -159,6 +165,15 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
     revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval
 
+    -- Never partial (§3.4): in the one-off mode, without shortcuts to skip 
+    -- CAs with, or when it's switched off
+    partialAllowed = 
+        config ^. typed @ValidationConfig . #partialValidation
+        && config ^. typed @ValidationConfig . #validationAlgorithm == Incremental
+        && case config ^. #proverRunMode of
+            ServerMode   -> True
+            OneOffMode _ -> False
+
     checkpointPeriodically = forever $ do 
         threadDelay $ toMicroseconds $ config ^. typed @StorageConfig . #walCheckpointInterval
         checkpointDatabase appContext
@@ -172,19 +187,22 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
       where
         -- `retried` are the TAs that this run validates again after a run that failed
         triggeredValidationLoop run retried = do 
-            talsToValidate <- waitForTasToValidate            
+            (talsToValidate, requested) <- waitForTasToValidate            
             latestVersion  <- DB.roTxT database DB.getLatestVersion
             worldVersion   <- newWorldVersionAfter latestVersion
-            validated      <- validateTAs workflowShared worldVersion talsToValidate
+            let requests | partialAllowed = requested
+                         | otherwise      = ValidateWhole <$ requested
+            validated      <- validateTAs workflowShared worldVersion talsToValidate requests
 
             -- A run that failed loses what asked for its TAs, so they are asked
             -- for again. Only once: a failure that happens again isn't likely 
             -- to go away by itself, and then the TAs wait until they are due.
+            -- Whole, since the CAs the failed run was after aren't known here.
             let again | validated = mempty
                       | otherwise = Set.fromList (map getTaName talsToValidate) `Set.difference` retried
             unless (Set.null again) $ do
                 logInfo logger [i|Will validate #{Set.toList again} again after the failure.|]
-                requestRevalidation (workflowShared ^. #tasToValidate) again
+                requestRevalidation (workflowShared ^. #tasToValidate) $ Map.fromSet (const ValidateWhole) again
 
             case config ^. #proverRunMode of     
                 ServerMode -> scheduleNextAndLoop again
@@ -221,14 +239,19 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                                 Set.fromList . map (getTaName . (^. #tal)) <$> DB.getTAs tx
                             pure $ filter ((`Set.member` cached) . getTaName) tals
 
+                -- The first run is of whole TAs (C1): the configuration or the
+                -- program may have changed since the buckets were saved
                 atomically $
                     case readyForFirstRun of
-                        _ : _ -> reset >> pure readyForFirstRun
-                        []    -> do 
-                            tas <- readTVar (workflowShared ^. #tasToValidate)
-                            when (Set.null tas) retry
+                        _ : _ -> do 
                             reset
-                            pure $ filter (\tal -> getTaName tal `Set.member` tas) tals                           
+                            pure (readyForFirstRun, Map.fromList [ (getTaName tal, ValidateWhole) | tal <- readyForFirstRun ])
+                        []    -> do 
+                            requests <- readTVar (workflowShared ^. #tasToValidate)
+                            when (Map.null requests) retry
+                            reset
+                            let talsToValidate = filter (\tal -> getTaName tal `Map.member` requests) tals
+                            pure (talsToValidate, requests `Map.restrictKeys` Set.fromList (map getTaName talsToValidate))
               where
                 reset = writeTVar (workflowShared ^. #tasToValidate) mempty
                     
@@ -344,9 +367,11 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         let clockTime = durationMs startUpTime now
         pushSystem logger $ resourceUsageMetric "root" clockTime stats
 
-    validateTAs workflowShared worldVersion talsToValidate = do  
+    validateTAs workflowShared worldVersion talsToValidate requests = do  
         let taNames = map getTaName talsToValidate
-        logInfo logger [i|Validating TAs #{taNames}, world version #{worldVersion} |]
+            asked request = [ ta | ta <- taNames, Map.findWithDefault ValidateWhole ta requests == request ]
+        logInfo logger $ [i|Validating TAs #{taNames}, world version #{worldVersion}, |] <>
+                         [i|whole: #{asked ValidateWhole}, the CAs that changed: #{asked ValidateChanged}|]
         
         (result, elapsed) <- timedMS processTALs            
         -- The ones that came before there was any version to add them to
@@ -361,7 +386,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         pure $ isJust result
       where
         processTALs = do
-            (z, workerVS) <- runValidationWorker worldVersion talsToValidate mempty
+            (z, workerVS) <- runValidationWorker worldVersion talsToValidate requests
 
             -- Workers that exceeded their limits are not about any TA, 
             -- so they go to the common validations of the version.
@@ -472,7 +497,9 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                         [i|changed = #{changed}, took #{elapsed}ms.|]
                     pure $ if changed then Just taName else Nothing
 
-        requestRevalidation (workflowShared ^. #tasToValidate) $ Set.fromList changedTaNames
+        -- A TA with another certificate is validated whole (§3.4)
+        requestRevalidation (workflowShared ^. #tasToValidate) $ 
+            Map.fromList [ (ta, ValidateWhole) | ta <- changedTaNames ]
 
     -- Delete objects in the store that were read by top-down validation 
     -- longer than `shortLivedCacheLifeTime` hours ago.
