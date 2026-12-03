@@ -64,7 +64,7 @@ import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
 import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..), ValidationRequest (..))
-import           RPKI.Validation.TopDown.Partial (changedKeys, unaskedChanges)
+import           RPKI.Validation.TopDown.Partial (changedKeys, maxLoggedChanges, unaskedChanges)
 import           RPKI.Store.Types                (ObjectChange (..))
 
 import           RPKI.AppContext
@@ -729,8 +729,6 @@ readRunBase AppContext {..} now taNames requests =
             }
   where
     requestOf ta = Map.findWithDefault ValidateWhole ta requests
-    -- Like `manifestUpdatesCap`, past it the TA is validated whole
-    maxLoggedChanges = 50_000
 
 -- To be called by the validation worker process
 runValidation :: AppContext

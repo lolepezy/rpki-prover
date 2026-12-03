@@ -8,6 +8,7 @@ module RPKI.Validation.TopDown.Partial where
 import           Control.Concurrent.STM
 import           Control.Monad
 import           Data.Functor.Identity
+import           Data.Int                         (Int64)
 import           Data.IORef
 import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
@@ -143,6 +144,11 @@ changedKeys stored changes =
         _                          -> True
       where
         issues = maybe False (.hasIssues) bucket
+
+-- | Past this many changes in the log since the buckets of a TA were saved,
+-- the TA is validated whole, as past `manifestUpdatesCap` new manifests
+maxLoggedChanges :: Int64
+maxLoggedChanges = 50_000
 
 -- | Step 2: the keys to resume. A key with a dirty ancestor is reached from
 -- that ancestor.
