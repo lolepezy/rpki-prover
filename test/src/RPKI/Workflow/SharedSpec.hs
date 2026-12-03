@@ -5,16 +5,18 @@ module RPKI.Workflow.SharedSpec where
 import           Control.Concurrent
 import           Control.Concurrent.Async
 import           Control.Concurrent.STM
+import           Control.Lens             ((&), (.~))
 import           Control.Monad
 
 import           Data.Map.Strict          (Map)
 import qualified Data.Map.Strict          as Map
 
-import           Data.Hourglass           (Seconds)
+import           Data.Hourglass           (Seconds (..))
 
 import           Test.Tasty
 import qualified Test.Tasty.HUnit         as HU
 
+import           RPKI.Config
 import           RPKI.Domain
 import           RPKI.Logging
 import           RPKI.Time
@@ -29,7 +31,8 @@ revalidationOnExpirySpec = testGroup "Revalidation when TAs are due" [
         HU.testCase "Revalidates when validations find the same expiration time again" shouldRevalidateForSameExpiration,
         HU.testCase "Revalidates whole again an interval later, unless a validation tells otherwise" shouldRevalidatePeriodically,
         HU.testCase "Is due at the first object to expire, or an interval after the validation" shouldBeDueAfterValidation,
-        HU.testCase "Is due whole an interval after the last validation of all of it" shouldBeDueAfterPartialValidation
+        HU.testCase "Is due whole an interval after the last validation of all of it" shouldBeDueAfterPartialValidation,
+        HU.testCase "Is validated whole less often when it can be validated in part" shouldValidateWholeLessOften
     ]
 
 
@@ -157,3 +160,23 @@ revalidatedWithin microseconds tasToValidate taName = do
 ripe, arin :: TaName
 ripe = TaName "ripe"
 arin = TaName "arin"
+
+
+-- | Phase 5.2: the runs between the whole ones can be partial, so the whole 
+-- ones can be further apart
+shouldValidateWholeLessOften :: HU.Assertion
+shouldValidateWholeLessOften = do
+    let config = defaultConfig 
+            & #proverRunMode .~ ServerMode
+            & #validationConfig . #validationAlgorithm .~ Incremental
+            & #validationConfig . #partialValidation .~ True
+            & #validationConfig . #revalidationInterval .~ Seconds 900
+            & #validationConfig . #wholeValidationInterval .~ Seconds 3600
+    HU.assertEqual "With partial validation" 
+        (Seconds 3600) (wholeValidationEvery config)
+    HU.assertEqual "With partial validation off" 
+        (Seconds 900) (wholeValidationEvery $ config & #validationConfig . #partialValidation .~ False)
+    HU.assertEqual "Without shortcuts to keep CAs with" 
+        (Seconds 900) (wholeValidationEvery $ config & #validationConfig . #validationAlgorithm .~ FullEveryIteration)
+    HU.assertEqual "In the one-off mode" 
+        (Seconds 900) (wholeValidationEvery $ config & #proverRunMode .~ OneOffMode "vrps.csv")

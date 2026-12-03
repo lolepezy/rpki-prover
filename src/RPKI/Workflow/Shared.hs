@@ -19,6 +19,7 @@ import qualified Data.Map.Strict                 as Map
 import           Data.String.Interpolate.IsString
 
 import           RPKI.AppContext
+import           RPKI.Config                     (wholeValidationEvery)
 import           RPKI.Domain
 import           RPKI.Fetch.Fetch
 import           RPKI.Logging
@@ -74,7 +75,7 @@ withWorkflowShared AppContext {..} prometheusMetrics tals f = do
         -- Also the TAs that won't be validated until something asks for it, 
         -- e.g. the ones without a TA certificate yet
         nextValidation <- newTVar $ Map.fromList 
-            [ (getTaName tal, dueFirst (config ^. #validationConfig . #revalidationInterval) now) 
+            [ (getTaName tal, dueFirst (wholeValidationEvery config) now) 
             | tal <- tals ]
         pendingCas     <- newTVar mempty
         pure WorkflowShared {..}
@@ -97,7 +98,7 @@ requestRevalidation tasToValidate requests =
 --
 --  * the CAs whose objects expire or become valid, right after the first of 
 --    them does;
---  * all of it, once it hasn't been validated whole for revalidationInterval. 
+--  * all of it, once it hasn't been validated whole for `wholeValidationEvery`. 
 --
 -- The latter is in case something that should have asked for a revalidation 
 -- didn't, so that the payloads of a TA are never older than that. Only a run 

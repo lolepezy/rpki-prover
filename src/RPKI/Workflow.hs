@@ -84,7 +84,8 @@ import qualified UnliftIO.Exception              as UIO
 {- 
     Fully asynchronous execution.
 
-    - Every TA is validated at least every revalidationInterval.
+    - Every TA is validated whole at least every wholeValidationInterval, or 
+      every revalidationInterval without partial validation (`wholeValidationEvery`).
 
     - Validation creates a list of repositories mentioned in the certificates.
 
@@ -92,7 +93,8 @@ import qualified UnliftIO.Exception              as UIO
 
     - After every fetch, the TAs that use the repository are revalidated if 
       the manifests the fetch stored change what the last validation found, 
-      i.e. differ from the manifest shortcuts of their CAs: now, or when such 
+      i.e. differ from the manifest shortcuts of their CAs, or a run would
+      validate their CAs again by the rule of their buckets: now, or when such
       a manifest becomes current (RPKI.Workflow.Revalidation). A manifest 
       whose objects aren't all stored yet waits for them, and any new object 
       other than a manifest or a CRL is a reason to revalidate as well, so it
@@ -104,7 +106,7 @@ import qualified UnliftIO.Exception              as UIO
     - Such a validation is of the CAs that changed, as the change log and the
       validity of the objects in their buckets tell (PER-CA-REVALIDATION.md). 
       A TA is validated whole on its first run, when its certificate changes, 
-      every revalidationInterval, after a run that failed and when partial 
+      at least every wholeValidationInterval, after a run that failed and when partial 
       validation is off.
 
     - A TA is validated not more often than every minimalRevalidationInterval.
@@ -164,7 +166,8 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
   where
     allTaNames = map getTaName tals
 
-    revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval
+    -- The periodic validation is of the whole TA (Phase 5.2)
+    wholeInterval = wholeValidationEvery config
 
     checkpointPeriodically = forever $ do 
         threadDelay $ toMicroseconds $ config ^. typed @StorageConfig . #walCheckpointInterval
@@ -173,7 +176,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
     revalidate workflowShared = 
         race_
             (triggeredValidationLoop FirstRun mempty)
-            (revalidateWhenDue logger revalidationInterval
+            (revalidateWhenDue logger wholeInterval
                 (workflowShared ^. #nextValidation) (workflowShared ^. #tasToValidate))
 
       where
@@ -441,13 +444,13 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                             updateUnaskedBuckets (workflowShared ^. #prometheusMetrics) ta
                     -- What this validation found replaces what the previous ones did
                     let validatedAt = versionToInstant worldVersion
-                        dueAfter r  = dueAfterValidation revalidationInterval validatedAt 
+                        dueAfter r  = dueAfterValidation wholeInterval validatedAt 
                                         (r ^. #validatedWhole) (r ^. #earliestValidityChange)
                     atomically $ do
                         modifyTVar' (workflowShared ^. #nextValidation) $ \dues -> 
                             Map.foldlWithKey' 
                                 (\ds ta r -> Map.insert ta (dueAfter r $ Map.findWithDefault 
-                                                (dueFirst revalidationInterval validatedAt) ta ds) ds) 
+                                                (dueFirst wholeInterval validatedAt) ta ds) ds) 
                                 dues discovered
                         modifyTVar' (appState ^. #rsyncPublicationPoints) $ Map.union $
                             fmap (^. #rsyncPublicationPoints) discovered
