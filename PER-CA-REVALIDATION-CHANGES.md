@@ -1081,3 +1081,391 @@ its workers from `/proc`, worker CPU by kind from the logs. It runs on for 24 h.
 - **Whole runs of all the TAs at once** cost 15.5 s CPU every 15 minutes, most of the
   validation CPU now.
 - **Phase 5.**
+
+## After Phase 4 — two wake-ups, stable paths and Phase 5.2
+
+Commits `4637462e..181aad16`, on the branch after the Phase 4 report. They came out of
+the first 12 hours of B4:
+- the safety net's first report was a false positive;
+- looking into it showed the fetcher didn't apply the rule the worker finds changed CAs
+  with;
+- the safety net's later reports were issue paths that depend on how a CA is entered.
+
+Then Phase 5.2, as the maintainer decided on 2026-12-03: whole runs every hour, with
+Phase 5.1 deferred.
+
+### 1. Size
+
+`git diff --numstat 9d385f6b..181aad16`, about 190 lines of production code added and
+70 removed:
+
+| File | Added | Removed | Group |
+|---|---|---|---|
+| `src/RPKI/Workflow/Revalidation.hs` | 55 | 4 | production |
+| `src/RPKI/Validation/TopDown.hs` | 46 | 28 | production |
+| `src/RPKI/Workflow.hs` | 33 | 28 | production |
+| `src/RPKI/Config.hs` | 22 | 0 | production |
+| `app/Main.hs` | 12 | 2 | production |
+| `Fetcher.hs`, `Partial.hs`, `Shared.hs`, `Bucket.hs` | 20 | 10 | production |
+| `RevalidationSpec.hs`, `SharedSpec.hs`, `TopDownSpec.hs` | 113 | 28 | tests |
+| `perf/live-check.sh` (new) | 69 | – | scripts |
+
+New things:
+- **`Revalidation.pendingChanges` and `changedSinceBuckets`:** what a run of a TA would
+  find changed for a CA, for the fetcher.
+- **`Partial.maxLoggedChanges`,** moved out of `readRunBase`.
+- **`RunBase.logHead`.**
+- **`TopDown.focusOnCa`.**
+- **`Config.partialValidationAllowed`,** moved out of `runAll`, and
+  `Config.wholeValidationEvery`.
+- **`ValidationConfig.wholeValidationInterval`** and `--whole-validation-interval`,
+  1 hour by default.
+- **`perf/live-check.sh`:** the check of a running instance against a whole run of a
+  copy of its cache, which was a script in `~/tmp` until now.
+
+### 2. Reading order
+
+1. [Revalidation.hs](src/RPKI/Workflow/Revalidation.hs): the module comment,
+   `manifestVerdict`, `pendingChanges`, `changedSinceBuckets`; then `revalidateFor` in
+   [Fetcher.hs](src/RPKI/Workflow/Fetcher.hs).
+2. [Workflow.hs](src/RPKI/Workflow.hs) `runValidation`: `checked` and `lateKeys` in the
+   safety net.
+3. [TopDown.hs](src/RPKI/Validation/TopDown.hs):
+   - `focusOnCa` and its two callers, `validateCa` and `validateCaNoFetch`;
+   - `manifestFullValidation` (`join $ uniqueFocusOn ...`, and `hasIssues` moved out of
+     `processChildren`);
+   - `validateChildObject`, `findAndValidateCrl` and `validateLocationForShortcut`.
+4. [Config.hs](src/RPKI/Config.hs) `wholeValidationEvery`, and where the workflow uses
+   it: `wholeInterval` in `runAll`, and `withWorkflowShared`.
+
+### 3. Existing functions that behave differently
+
+| Function | Before | After | Rule |
+|---|---|---|---|
+| `manifestVerdict` | `SameAsShortcut` when the manifest lists what the shortcut lists | Also only when a run wouldn't validate the CA again by its bucket: no issues in it, and a new CRL revokes the same serials | decision 6, C4 |
+| `runValidation`, the safety net | Asked: the changes up to the log head the run started from | Also the ones logged until the run ends | Phase 4 |
+| `manifestFullValidation` | The children were validated under the manifest's focus | In the scope of the CA; the manifest's focus is only around the checks of the manifest and its CRL | decision 7 |
+| `validateCa`, `validateCaNoFetch` | A CA from its certificate was in the path by its location | By its certificate's key, as from its shortcut; the TA certificate stays where its TAL says | decision 7, 2026-12-03 |
+| `validateChildObject`, `manifestFullValidation`, `findAndValidateCrl` | An object validated in full was in the path by its location | By its key | decision 7, 2026-12-03 |
+| `validateLocationForShortcut` | Reported multiple locations under an extra location focus | In the scope of the object, as for one validated in full | decision 7 |
+| The periodic moment: `revalidateWhenDue`, `dueAfterValidation`, `withWorkflowShared` | `revalidationInterval`, 15 minutes | `wholeValidationEvery`: 1 hour with partial validation, `revalidationInterval` without it | Phase 5.2 |
+
+Mechanical: `maxLoggedChanges` and `partialAllowed` moved; the warnings of `TopDownSpec`
+cleared.
+
+### 4. Invariants
+
+| Invariant | Enforced in | Pinned by |
+|---|---|---|
+| A fetch wakes the validation for a CA that a run would validate again | `changedSinceBuckets` in `manifestVerdict` | RevalidationSpec "Asks the buckets whether a run would validate the CA again", "Tells whether a new manifest is a reason to revalidate" |
+| Everything under a CA is in the same path however the CA is entered | `focusOnCa`; the keys in `validateChildObject`, `manifestFullValidation` and `findAndValidateCrl` | Not in a unit test. The live reproduction below gives no differences in content; `partial-diff.sh` 7/7 |
+| A TA is validated whole at least every `wholeValidationEvery` | `Due.periodic` | SharedSpec "Is validated whole less often when it can be validated in part", and the Phase 4 cases |
+
+### 5. Differences from master
+
+- **Issue paths:** an object validated in full is in the path by its key, as master
+  already put objects from shortcuts.
+  - `/api/validations` and the UI show a key as a link to the object's URL, the same
+    link as a location, so they look the same.
+  - Where master put a manifest's location around the issues of its children (full
+    validation only), there's none now.
+  - An object without a location, which master put in by its hash, is shown the same
+    way: the API finds its hash from the key.
+- **Whole runs** come every hour with partial validation on, every 15 minutes with it
+  off. `--whole-validation-interval` sets the hour.
+- **The fetcher** wakes the validation for a re-issued manifest of a CA with issues.
+  Master doesn't. On the live cache that's 85 manifests in 12 hours, about 7 an hour at
+  most.
+
+### 6. Numbers
+
+**What the safety net reported in B4** (the Phase 4 build): 344 buckets in 8 reports
+from 12:55 to 15:56, almost all 44 LACNIC ones and 70 RIPE ones, again and again.
+- Payloads were never different: a whole run over a copy of live4 at 18:20 left every
+  bucket as the partial runs had, in payloads, issues and publication points.
+- The LACNIC ones are under the registro.br hub (3,703 children). A new certificate of
+  the hub came from LACNIC's repository at 15:42:22, and the partial run three seconds
+  later validated 3,708 CAs.
+- **Reproduced offline:** two runs of all of LACNIC over one copy of the live cache, one
+  with the hub's manifest shortcut removed so that its children are entered from their
+  certificates.
+
+| Build | Buckets that differ in issues | In the entry |
+|---|---|---|
+| Phase 4 | 43 | 3,706 |
+| Manifest focus around its checks only (`14f65376`) | 23 | 3,686 |
+| Keys everywhere (`0ec8c857`) | 0 | 3,683, by `viaShortcut` (see 8) |
+
+**The first report** (08:54, one LACNIC bucket) was a fetch of registro.br that committed
+2 s into a whole run. The run read the new manifest, which was logged past the head it
+started from.
+
+**`partial-diff.sh`,** all seven scenarios, after `14f65376` and again after `0ec8c857`:
+no differences.
+
+**The wake-up rule** costs the fetcher, per fetch that stores manifests:
+- one read of the change log since its TAs' last runs, 214 rows on the live cache;
+- one bucket lookup per TA per manifest that lists what its shortcut lists.
+
+**B4 at 12½ hours** (the Phase 4 build against master):
+
+| | branch | master |
+|---|---|---|
+| Total CPU | 241 s/h | 376 s/h |
+| Validation workers | 90 s/h | 216 s/h |
+| Main process | 33 s/h | 38 s/h |
+| RSS of the main process, median | 313 MB | 353 MB |
+
+- Of the 90 s/h, the four whole runs an hour are about 61 (median 15.5 s each). The 44
+  partial runs an hour have a median of 187 ms.
+- Outputs differed at 6 of 13 hourly comparisons, by 1 to 10 VRPs each, and never at the
+  next one. Three of the six were AS834, whose ROAs change in RIPE, ARIN and AFRINIC
+  within hours. Two were registro.br ROAs that the branch had first and dropped first.
+  The one checked in full (CNNIC, 06:38) was a fetch three minutes apart.
+
+**B5,** the 24 h comparison of Phase 5.2, runs from 2026-12-03 18:35 UTC:
+- live5 (`51c7e7a7`, from a copy of live4's cache, HTTP 41801) against the same master;
+- the sampler and `b5-summary.sh` are in `~/tmp/rpki/per-ca-validation/b5`;
+- live4 keeps running until B4 ends, for a three-way window.
+
+`perf/live-check.sh` on live5 after its first run: no differences in payloads,
+publication points or issues. 157 buckets differ only in their entry, manifest keys,
+object count or next change.
+
+live5's first run reported 136 buckets nothing asked for (ARIN 24, LACNIC 44, RIPE 68).
+It wrote the issues of the copied cache in the new paths, so B5 counts the safety net
+from its second whole run.
+
+### 7. Where bugs would hide
+
+- **`changedSinceBuckets`.**
+  - A CA with a bucket in only one of the repository's TAs counts there only.
+  - A TA past `maxLoggedChanges` counts every CA as changed, so the fetcher wakes the
+    validation; the run validates that TA whole anyway.
+- **`focusOnCa`.**
+  - The TA certificate is told apart by `currentPathDepth == 0`, so resuming the root
+    has to keep that depth.
+  - A certificate whose key isn't found by its hash falls back to its location. It is in
+    the cache, since it was just read from it.
+- **Loops.** `vUniqueFocusOn` now compares manifest keys, not locations. Two different
+  manifest objects at one URL in a loop aren't caught by the scope, but the claims are
+  what stop loops (a key already claimed in the run isn't descended into again), as on
+  the shortcut path.
+- **A missing trigger** now lasts up to an hour, not 15 minutes. The safety net and B5
+  watch for one.
+- **A CRL stored in a fetch before the manifest that lists it,** with a run in between,
+  doesn't make its CA dirty once the manifest comes. Decision 6 compares the log with
+  the bucket, and the run consumed the CRL's row while the manifest still listed the
+  old CRL. Only a whole run catches it, now within the hour. It needs the two halves of
+  one publication in two fetches, which RRDP deltas don't do.
+
+### 8. Leftovers
+
+- **`viaShortcut` in the entry.**
+  - When a parent loses its shortcut, its children are entered from their
+    certificates. The next partial run that reaches them validates them again, and the
+    next whole run rewrites their entries.
+  - The two ways report the same now, so the field could go: a format change.
+- **A re-issued certificate** changes the path of everything under it once, since it's
+  in the path by its key. The subtree is validated and rewritten once. LACNIC re-issues
+  the registro.br hub's certificate about once a day.
+- **Phase 5.1** is deferred. It's needed only for an interval of whole runs near the
+  24 h lifetime of manifests and CRLs in the cache. It would also save the ~0.5 s that
+  whole runs spend marking objects.
+- **Whole runs of all the TAs at once,** now 15.5 s CPU an hour.
+- **The per-version cost of the main process,** ~360 ms (Phase 4 leftovers).
+- **To fill in:** B4's 24 h numbers, and B5.
+
+## Final report
+
+This is the §8.3 report for the work up to Phase 5.2, for reading on its own. The
+sections above have the details per phase.
+
+### What it does
+
+A validation used to go through every object of a TA. Now it validates the CAs that
+changed, and keeps what every other CA gave last time. Each CA's result is stored on
+its own, as a **bucket**. A whole run still comes every hour, as a safety net. The
+payloads served are the same as before.
+
+```text
+ fetch worker ─────────── one transaction ─────────────▶  objects
+      │                                                   object_changes (seq, AKI, kind, digest)
+      ▼
+ main process, revalidateFor:
+   storedByFetch ─▶ manifestVerdict (the shortcut, then the bucket's rule)
+      │ RevalidateNow
+      ▼
+   tasToValidate: TA ─▶ ValidateChanged ◀── revalidateWhenDue: a validity change in the TA's buckets
+                        ValidateWhole   ◀── revalidateWhenDue: Due.periodic, every hour
+                                        ◀── the first run, a new TA certificate, the retry after a failure
+      │
+      ▼
+ validation worker, runValidation:
+   readRunBase, one read transaction: log head H; ta_sync heads; changedKeys + getDueBuckets ─▶ asked
+   per TA: WholeTa (validateFromTACert) or SomeCas asked (validatePartially:
+           resume CAs from their entries, keep clean children, delete what's gone, claimant rounds)
+   prepareBucketWrites (content hash) ─▶ the safety net (whole runs) ─▶ version transaction:
+           saveBuckets (compare-and-set on ta_sync, seen_seq = H), validation_outcomes, pruning
+      │ reply
+      ▼
+ main process:
+   BucketIndex catch-up (getBucketChangesSince) ─▶ per-TA VRPs, ASPAs, BGPsec ─▶ completeVersion (SLURM)
+   ─▶ RTR, HTTP;   Due per TA;   the limits of a TA;   adjustFetchers
+```
+
+### Glossary
+
+- **Bucket:** what validating one CA gives, by (TA, SKI): its entry, manifest and CRL,
+  payloads, issues, metrics, publication points, next change and object count. It holds
+  nothing of the CAs under it. Table `ca_buckets`, with history by version.
+- **Entry:** how validation got to a CA: the claiming certificate's key, the parent's
+  SKI, path depth, scopes, verified resources, overclaiming and `viaShortcut`. A partial
+  run resumes a CA from it.
+- **Claim, owner:** the certificate whose bucket has a key. The existing owner wins
+  (decision 1).
+- **Claimant:** another certificate of the same key, waiting in `ca_claimants`. It gets
+  a follow-up round of the run when the owner's bucket goes.
+- **Change log:** `object_changes`. Every stored object, by the key of its issuer, with
+  the digest of a manifest's objects or a CRL's revoked serials.
+- **Seen:** `ta_sync.seen_seq`. The changes in the log up to there are in the TA's
+  buckets.
+- **Head:** `ta_sync.version`, the last version that wrote a TA's buckets. A write is a
+  compare-and-set on it (C3).
+- **Dirty, asked:** a CA that a partial run validates: one with a change in the log that
+  its bucket doesn't have, a due bucket, or a claimant's parent (decision 6).
+- **Kept:** a clean child that a partial run doesn't descend into; its bucket stays.
+- **Whole run, partial run:** `WholeTa` validates the TA from its certificate. `SomeCas`
+  validates the dirty CAs and what's on the way to them.
+- **Due:** a bucket's next change, when one of its objects expires or becomes valid.
+  Also a TA's periodic moment, when it is to be validated whole.
+- **Unsynced:** a TA whose run didn't commit (C1). It's validated whole: at start-up,
+  and in the retry after a failure.
+- **Index:** `BucketIndex` in the main process. It holds the buckets' payloads in packed
+  arrays per TA and catches up from the version it last applied (C2).
+- **Safety net:** a whole run counts the buckets whose payloads, issues or publication
+  points changed although nothing asked for them, a sign of a missing trigger.
+
+### Size and benefit
+
+The branch against master `a8ffe373`, about 60 commits:
+
+| | Added | Removed | Budget (§8.1) |
+|---|---|---|---|
+| Production | 2,942 | 478 | ~2,150 added, ~200 removed |
+| Tests | 1,164 | 85 | ~1,200 |
+| Bench and scripts | 874 | 58 | ~200 |
+
+- **Production is ~37% over its budget.** The overrun is the parts the plan didn't
+  foresee:
+  - the HTTP API reading buckets (`HttpServer.hs`, +111);
+  - the change log and the safety net;
+  - the claimant rounds (Phase 3);
+  - the main process putting TAs together from the index instead of the worker
+    (decision 5, revisited).
+- **Bench and scripts are four times their budget:**
+  - the bench's `--dirty`, `--replay`, `--dump`, `--save` and `--die-before-save`;
+  - `partial-diff.sh` and `live-check.sh`;
+  - the scripts in `perf/per-ca`.
+
+The biggest modules:
+
+| Module | Added | Removed |
+|---|---|---|
+| `TopDown.hs` | 495 | 150 |
+| `Database.hs` | 494 | 44 |
+| `Workflow.hs` | 387 | 126 |
+| `Bucket.hs` (new) | 343 | – |
+| `Partial.hs` (new) | 255 | – |
+| `BucketIndex.hs` (new) | 233 | – |
+| `Context.hs` | 216 | 36 |
+
+What it bought, on one Linux host against master over the same hours:
+
+| | master | branch | Source |
+|---|---|---|---|
+| Validation workers | 216 s/h | 90 s/h with whole runs every 15 min; B5 for every hour | B4 at 12½ h |
+| Total CPU of an instance | 376 s/h | 241 s/h | B4 |
+| Main process | 38 s/h, 353 MB | 33 s/h, 313 MB | B4 |
+| A partial run | – | median 187 ms worker CPU | B4 |
+| Bytes written per version | 2.45 MB median | 0.09 MB | Phase 2 |
+| The version transaction | 300–450 ms | 2–22 ms | Phase 2 |
+
+The plan's targets for Phase 4 hold: validation at 43% of B0 (target at most 60%), the
+main process below master's, RSS below master's. With whole runs every hour, validation
+should come to about 45 s/h, ~21% of B0 (target at most 25% for Phase 5.2); B5 measures
+it.
+
+### How to debug
+
+**A CA's current bucket and its history.** Closed rows are kept only back to the oldest
+version kept, 3 by default.
+
+```sql
+SELECT ta_name,
+       datetime(valid_from / 1e9, 'unixepoch') AS valid_from,
+       datetime(valid_to / 1e9, 'unixepoch')   AS valid_to,
+       hex(parent_ski), cert_key, mft_key, crl_key, object_count,
+       datetime(next_change / 1e9, 'unixepoch') AS next_change,
+       roas IS NOT NULL AS has_roas, state IS NOT NULL AS has_issues,
+       hex(substr(content_hash, 1, 6)) AS hash
+FROM ca_buckets WHERE ski = x'<SKI in hex>' ORDER BY ta_name, valid_from;
+```
+
+**The change log and how far each TA is in it.**
+
+```sql
+SELECT * FROM ta_sync;
+SELECT seq, hex(aki), kind, hex(digest) FROM object_changes ORDER BY seq DESC LIMIT 20;
+```
+
+**Logs,** at debug level:
+- what wakes a run:
+  - `... stored N new manifest(s), K of them to revalidate for, ..., decision: ...`
+  - `X was due for its periodic revalidation ...`
+  - `An object of X expired or became valid ...`
+- what a run is: `Validating TAs [...], world version V, whole: [...], the CAs that
+  changed: [...]`;
+- what it did:
+  - `Validated N CA(s) of TA 'x', M gone, took ...` (partial)
+  - `Validated TA 'x', got N VRPs, took ...` (whole)
+  - `Buckets: N written, M replaced or deleted, hashed in ...`
+- the main process: `Brought the bucket index up to version V, changed TAs: [...],
+  took ...`;
+- the safety net: the warning `The run of all of X changed N bucket(s) that no change in
+  the log or in the validity of objects asked for, e.g. [...]`, and the debug line on
+  buckets built anew with what they had.
+
+**Metrics:** `rpki_prover_full_validation_unasked_changes{trustanchor}`, the safety
+net's count at the last whole run of each TA.
+
+**Comparing a partial run with a whole one:**
+- `perf/live-check.sh ROOT WORK BIN` checks a running instance against a whole run of a
+  copy of its cache.
+- `perf/partial-diff.sh` runs seven offline scenarios.
+- `validate-tas-bench --dirty=FILE|random:K|due|log --dump=DIR` validates a cache copy
+  in part and dumps the results.
+
+**The off switch:** `--no-partial-validation`. Every run is then whole, every
+`--revalidation-interval`, and the buckets are still kept and served.
+
+### How to remove the feature
+
+- **Partial runs only.** The buckets pay for themselves (Phase 2: bytes written, the
+  version transaction, the main process), so they can stay. The quick way is to make
+  `--no-partial-validation` the default. To delete the code:
+  - `Partial.hs`, and `validatePartially`, `validateRounds`, `keepUnchangedChild` and
+    the resuming in `TopDown.hs`;
+  - `ValidationRequest` and `RevalidationScope`, and the `ValidateChanged` requests
+    from fetches and validity changes;
+  - `object_changes` and `ta_sync.seen_seq`;
+  - the safety net;
+  - `changedSinceBuckets` and `wholeValidationInterval`.
+
+  `ca_claimants` and the claim rule stay, since whole runs use them.
+- **Everything.**
+  - Revert Phases 1–4: the tables `ca_buckets`, `ca_claimants`, `ta_sync` and
+    `object_changes`, `BucketIndex`, and `Bucket.hs`.
+  - Put the payload columns back into `validation_outcomes`.
+  - Restore the readers in `Database.hs` and `HttpServer.hs`.
+  - Bump the database version.

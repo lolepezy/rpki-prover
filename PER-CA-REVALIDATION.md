@@ -605,8 +605,16 @@ These are ordered by value. Each one is optional.
    shortcut tables. Until then, the full pass has to run more often than
    `shortLivedCacheLifeTime` (24 h). Otherwise the manifests of untouched CAs are
    deleted, which is the `lost-mfts` scenario.
+   - **Deferred, 2026-12-03, by the maintainer.** Whole runs mark every object they
+     use, so an interval of an hour is far inside the 24 h. Cleanup by liveness is
+     needed only for intervals near a day; it would also save the ~0.5 s of marking per
+     whole run.
 2. **A longer full-pass interval,** e.g. 1 h, once cleanup by liveness is in and
    `fullPassChangedBuckets` has stayed near zero.
+   - **Done 2026-12-03** (`51c7e7a7`): `--whole-validation-interval`, 1 hour by default
+     and only with partial validation; `--revalidation-interval` stays 15 minutes for
+     the rest. The safety net's reports in B4 turned out to be issue paths, fixed first
+     (decision 7). B5 runs from 2026-12-03 18:35 UTC.
 3. **Leaf payloads from buckets during a full pass.** When a CA's current bucket was
    built from the same manifest and nothing in it has expired, the full pass takes its
    leaves from the bucket. This replaces `mft_leaf_payloads` on `simple-payload-cache`.
@@ -750,6 +758,14 @@ These are ordered by value. Each one is optional.
      changed in the same 43 minutes.
    - The alternatives were leaving the scopes out of the entry and the hash, with
      Phase 3 rebuilding them from the ancestors' buckets, or accepting the churn.
+   - **Extended 2026-12-03, after B4.** The full path still differed from the shortcut
+     path: a manifest validated in full had its children under its location, and an
+     object validated in full was in the path by its location, not its key. After a
+     hub's certificate or manifest was re-issued, the issues of 44 LACNIC and 70 RIPE
+     buckets flipped one way and back, and a partial run revalidated 3,708 CAs.
+     - The manifest's focus is now only around its checks in both paths.
+     - The maintainer chose keys everywhere: everything under the TA certificate is in
+       the path by its object key. The API shows a key as the same link as a location.
 
 ## 6. Risks
 
@@ -922,17 +938,17 @@ with the same TALs and options and its own root. Record:
 
 ### 7.5 Results
 
-| | B0, Mac, master, 18–19 Nov | B0, Linux, master, 30 Nov–1 Dec | Phase 2 | Phase 4 | Phase 5.2 |
+| | B0, Mac, master, 18–19 Nov | B0, Linux, master, 30 Nov–1 Dec | Phase 2 | Phase 4 (B4, first 12½ h) | Phase 5.2 |
 |---|---|---|---|---|---|
-| Validation CPU, s/h | 116 | 209 | not comparable, depends on the run mix (see the Phase 2 report) | | |
-| Validation runs/h | 40.4 | 49.1 | | | |
-| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | 4.5 s / 4.2 s | 5.0 s / 4.6 s (master in the same window: 4.4 s / 4.3 s) | | |
+| Validation CPU, s/h | 116 | 209 | not comparable, depends on the run mix (see the Phase 2 report) | 90 (master in the same window: 216) | B5 running |
+| Validation runs/h | 40.4 | 49.1 | | 48.3: 3.9 whole, 44.4 partial | |
+| Single-TA run CPU, RIPE / ARIN | 2.9 s / 3.1 s | 4.5 s / 4.2 s | 5.0 s / 4.6 s (master in the same window: 4.4 s / 4.3 s) | a partial run 187 ms median, a whole run of all TAs 15.5 s | |
 | Fixed cost per worker run (F) | ~0.6 s | ~0.6 s wall, ~1.0 s CPU (see below) | the version transaction 302–450 ms → 2–22 ms; AFRINIC-only worker 895 ms CPU, 492 ms wall | | |
 | Worker max heap, RIPE-only run | 472 MB | 469 MB | 472 MB | | |
-| Main process CPU, s/h | | 30.5 (9.6-day average) | 23.5 (master in the same window: 36.1) | | |
-| Main process RSS | | 425 MB | 373 MB (master: median 344, 292–430) | | |
+| Main process CPU, s/h | | 30.5 (9.6-day average) | 23.5 (master in the same window: 36.1) | 33.2 (master: 37.5) | |
+| Main process RSS | | 425 MB | 373 MB (master: median 344, 292–430) | median 313 MB (master: 353) | |
 | Bytes written per version | `roas` alone: RIPE 2.6 MB, ARIN 3.4 MB, APNIC 2.0 MB | `roas` alone: RIPE 2.4 MB, ARIN 2.7 MB, APNIC 1.85 MB, LACNIC 0.5 MB, AFRINIC 0.26 MB | median 0.09 MB, p90 0.88 MB (master: 2.45 / 5.18 MB) | | |
-| Main process time to apply a version | | 340–440 ms (`Re-read payloads`) | median 273 ms, p90 380 (master: 390 / 437) | | |
+| Main process time to apply a version | | 340–440 ms (`Re-read payloads`) | median 273 ms, p90 380 (master: 390 / 437) | index catch-up 0 ms (p90 3), publishing 111 ms, the main page 248 ms | |
 
 How the Linux B0 was measured (2026-12-01):
 - **Live:** the long-running instance in `~/tmp/rpki/master` (0.11.1, one PR before
@@ -1084,13 +1100,19 @@ After Phase 4, and again after any Phase 5 work:
 This section is for whoever picks the work up in a new session or on another machine.
 
 **State on 2026-12-03.**
-- Phases 0 to 4 are done and committed on branch `per-ca-validation`, in small
-  commits; the maintainer asked for that. The reports are in
-  `PER-CA-REVALIDATION-CHANGES.md`.
+- Phases 0 to 4 and Phase 5.2 are done and committed on branch `per-ca-validation`, in
+  small commits; the maintainer asked for that. Phase 5.1 is deferred (§4). The
+  reports, and the final report of §8.3, are in `PER-CA-REVALIDATION-CHANGES.md`.
 - Phase 4's 24 h comparison with master (B4) runs from a live instance in
   `~/tmp/rpki/per-ca-validation/live4` (HTTP 41771) against a master instance in
   `~/tmp/rpki/per-ca-validation/api-master` (HTTP 41791), with the sampler and
-  `b4-summary.sh` in `~/tmp/rpki/per-ca-validation/b4`.
+  `b4-summary.sh` in `~/tmp/rpki/per-ca-validation/b4`. It ends 2026-12-04 05:38 UTC.
+- Phase 5.2's comparison (B5) runs from `~/tmp/rpki/per-ca-validation/live5` (HTTP
+  41801, build `51c7e7a7`) against the same master, from 2026-12-03 18:35 UTC, with
+  `b5-summary.sh` in `~/tmp/rpki/per-ca-validation/b5`.
+- After B4, the safety net's reports were issue paths, and the fetcher didn't wake the
+  validation by the worker's rule; both are fixed (decision 7, extended; and the
+  report section "After Phase 4").
 - The HTTP API and the main process's heap were brought back to master's (see the
   report section on the HTTP API); a containers 0.7 bug kept half the index slices
   unevaluated.
@@ -1102,7 +1124,8 @@ This section is for whoever picks the work up in a new session or on another mac
   - 5: aggregate in the worker, from the blobs; revisited 2026-12-02: nothing
     aggregates in the worker, the readers and the main process put TAs together;
   - 6: the change log;
-  - 7: stable issue paths.
+  - 7: stable issue paths; extended 2026-12-03 to keys everywhere;
+  - Phase 5.1 deferred, Phase 5.2 as a new option of 1 hour (2026-12-03).
 - F is to be reduced after Phase 1, not before. The cost of the content hash (Phase 1,
   about +16% worker CPU after Phase 2) was accepted for now, to be optimised later.
   Phase 3 came first.
