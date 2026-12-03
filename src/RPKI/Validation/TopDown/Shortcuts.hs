@@ -25,6 +25,7 @@ import           RPKI.Store.Database    (rwTxT)
 import qualified RPKI.Store.Database    as DB
 import           RPKI.Store.Types
 import           RPKI.Time
+import           RPKI.Util                        (manifestContentDigest, revokedSerialsDigest)
 import           RPKI.Validation.Types
 import           RPKI.Validation.ObjectValidation
 
@@ -86,12 +87,14 @@ makeMftShortcut key
     ValidityPeriod {..} = manifestValidityPeriod mftObject
     serial = getSerial mftObject
     manifestNumber = mftObject.content.mftNumber
+    contentDigest = manifestContentDigest mftObject.content
     crlShortcut = let 
         SignCRL {..} = validCrl.signCrl
         in CrlShortcut {
             key = crlKey,
             notBefore = thisUpdateTime,
-            notAfter = nextUpdateTime
+            notAfter = nextUpdateTime,
+            revokedDigest = revokedSerialsDigest revokedSerials
         }            
     in MftShortcut { .. }
 

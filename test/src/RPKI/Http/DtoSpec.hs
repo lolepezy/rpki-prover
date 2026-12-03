@@ -35,13 +35,13 @@ httpDtoGroup = testGroup "HTTP API DTOs" [
                             [ showVrp vrp <> "," <> Text.unpack ta
                             | (TaName ta, vrps_) <- perTA vrps, vrp <- vrpsToList vrps_ ],
 
-        QC.testProperty "Should write VRPs with URIs to CSV as their Show instances do" $
-            forAll (listOf ((,,) <$> elements ["rsync://a/b.roa", "https://c/d.roa"] <*> arbitrary <*> genVrp)) $ \rows ->
-                let dtos = [ VrpExtDto { uri = uri, vrp = toVrpDto vrp ta } | (uri, ta, vrp) <- rows ]
-                in unRawCSV (vrpExtDtosToCSV dtos)
+        QC.testProperty "Should write the VRPs of ROAs with their URIs to CSV as their Show instances do" $
+            forAll (listOf ((,,) <$> (TaName <$> genTa) <*> elements ["rsync://a/b.roa", "https://c/d.roa", "rsync://ü/ö.roa"] 
+                                 <*> listOf genVrp)) $ \roas ->
+                unRawCSV (roasToCSV roas)
                     === csv "URI,ASN,IP Prefix,Max Length,Trust Anchor\n"
                             [ Text.unpack uri <> "," <> showVrp vrp <> "," <> Text.unpack ta
-                            | (uri, TaName ta, vrp) <- rows ],
+                            | (TaName ta, uri, vrps) <- roas, vrp <- vrps ],
 
         QC.testProperty "Should write VRPs to JSON as the generic instance does" $
             withMaxSuccess 500 $ forAll (listOf ((,) <$> genVrp <*> genTa)) $ \rows ->

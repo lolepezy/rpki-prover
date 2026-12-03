@@ -618,15 +618,86 @@ schemaDDL =
                     version     INTEGER NOT NULL,
                     validations BLOB,
                     metrics     BLOB,
-                    roas        BLOB,
-                    spls        BLOB,
-                    aspa        BLOB,
-                    bgps        BLOB,
-                    gbrs        BLOB,
                     PRIMARY KEY (ta_name, version)
             )
         |]
     , "CREATE UNIQUE INDEX IF NOT EXISTS idx_validation_outcomes_common ON validation_outcomes(version) WHERE ta_name IS NULL"
+      -- What validation found under each CA, with its history by version, 
+      -- see RPKI.Validation.TopDown.Bucket. The buckets of version V are the 
+      -- rows with valid_from <= V AND (valid_to IS NULL OR valid_to > V).
+    , [sql|
+        CREATE TABLE IF NOT EXISTS ca_buckets (
+            ta_name      TEXT    NOT NULL,
+            ski          BLOB    NOT NULL,
+            valid_from   INTEGER NOT NULL,
+            valid_to     INTEGER,
+            parent_ski   BLOB,
+            cert_key     INTEGER NOT NULL,
+            mft_key      INTEGER,
+            crl_key      INTEGER,
+            -- The digests of the manifest's objects and of the CRL's revoked serials
+            mft_digest   BLOB,
+            crl_digest   BLOB,
+            entry        BLOB    NOT NULL,
+            next_change  INTEGER,
+            object_count INTEGER NOT NULL,
+            content_hash BLOB    NOT NULL,
+            -- The payloads by type, NULL when there are none, so that a reader
+            -- of one type reads only the rows that have it
+            roas         BLOB,
+            aspas        BLOB,
+            spls         BLOB,
+            bgps         BLOB,
+            gbrs         BLOB,
+            -- The issues, and the metrics apart: the main process reads them
+            state        BLOB,
+            metrics      BLOB,
+            pps          BLOB    NOT NULL,
+            PRIMARY KEY (ta_name, ski, valid_from)
+        )
+      |]
+    , "CREATE UNIQUE INDEX IF NOT EXISTS ca_buckets_current ON ca_buckets(ta_name, ski)        WHERE valid_to IS NULL"
+    , "CREATE INDEX        IF NOT EXISTS ca_buckets_parent  ON ca_buckets(ta_name, parent_ski) WHERE valid_to IS NULL"
+    , "CREATE INDEX        IF NOT EXISTS ca_buckets_due     ON ca_buckets(next_change)         WHERE valid_to IS NULL"
+    , "CREATE INDEX        IF NOT EXISTS ca_buckets_from    ON ca_buckets(valid_from)"
+    , "CREATE INDEX        IF NOT EXISTS ca_buckets_to      ON ca_buckets(valid_to)            WHERE valid_to IS NOT NULL"
+      -- The buckets of a version that have a payload type, issues or metrics.
+      -- Few buckets have most of them, without these the readers of a version 
+      -- go through all the buckets.
+    ] <> [ "CREATE INDEX IF NOT EXISTS ca_buckets_" <> column <> " ON ca_buckets(valid_from, valid_to) WHERE " 
+                <> column <> " IS NOT NULL"
+         | column <- ["roas", "aspas", "spls", "bgps", "gbrs", "state", "metrics"] ] <> [
+      -- Certificates that lost the claim of their key to the bucket's owner
+      [sql|
+        CREATE TABLE IF NOT EXISTS ca_claimants (
+            ta_name    TEXT    NOT NULL,
+            ski        BLOB    NOT NULL,
+            cert_key   INTEGER NOT NULL,
+            parent_ski BLOB    NOT NULL,
+            PRIMARY KEY (ta_name, ski, cert_key)
+        )
+      |]
+      -- The last version that wrote the buckets of a TA (C3)
+    , [sql|
+        CREATE TABLE IF NOT EXISTS ta_sync (
+            ta_name  TEXT    NOT NULL PRIMARY KEY,
+            version  INTEGER NOT NULL,
+            -- The changes up to here are in the TA's buckets
+            seen_seq INTEGER NOT NULL DEFAULT 0
+        )
+      |]
+      -- What fetches stored, in the order they committed: AUTOINCREMENT values 
+      -- are given under the write lock and never reused
+    , [sql|
+        CREATE TABLE IF NOT EXISTS object_changes (
+            seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+            aki    BLOB    NOT NULL,
+            -- 0 any object, 1 a manifest, 2 a CRL
+            kind   INTEGER NOT NULL,
+            -- Of the objects of a manifest, or of the serials a CRL revokes
+            digest BLOB
+        )
+      |]
     , "CREATE TABLE IF NOT EXISTS slurm       (key INTEGER PRIMARY KEY, value BLOB NOT NULL)"
     , "CREATE TABLE IF NOT EXISTS jobs        (key TEXT NOT NULL PRIMARY KEY, value BLOB NOT NULL)"
     , "CREATE TABLE IF NOT EXISTS metadata    (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)"
@@ -673,6 +744,7 @@ dropDDL = map (\t -> "DROP TABLE IF EXISTS " <> t)
     , "repositories"
     , "validations", "metrics", "roas", "spls", "aspas", "gbrs", "bgps"
     , "validation_outcomes", "slurm"
+    , "ca_buckets", "ca_claimants", "ta_sync", "object_changes"
     , "jobs", "metadata", "validated_by_version"
     , "erik_index_partitions", "erik_partitions", "erik_indexes"
     ]

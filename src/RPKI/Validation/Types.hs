@@ -55,7 +55,9 @@ data CaChildValidity = ValidCaChild | InvalidCaChild
 data CrlShortcut = CrlShortcut {
         key       :: {-# UNPACK #-} ObjectKey,
         notBefore :: {-# UNPACK #-} Instant,
-        notAfter  :: {-# UNPACK #-} Instant        
+        notAfter  :: {-# UNPACK #-} Instant,
+        -- | `revokedSerialsDigest`
+        revokedDigest :: Hash
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -68,7 +70,9 @@ data MftShortcut = MftShortcut {
         serial         :: {-# UNPACK #-} Serial,
         manifestNumber :: {-# UNPACK #-} Serial,
         crlShortcut    :: CrlShortcut,
-        hasIssues      :: Bool
+        hasIssues      :: Bool,
+        -- | `manifestContentDigest`
+        contentDigest  :: Hash
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)

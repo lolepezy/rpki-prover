@@ -11,6 +11,8 @@ import           Data.Generics.Product.Typed
 
 import qualified Data.ByteString                   as BS
 import qualified Data.List                         as List
+import qualified Data.List.NonEmpty                as NonEmpty
+import qualified Data.Set.NonEmpty                 as NESet
 import           Data.Maybe                        (catMaybes, fromJust, isJust, isNothing)
 import qualified Data.Map.Strict                   as Map
 import qualified Data.Set                          as Set
@@ -21,6 +23,9 @@ import           Data.Int                          (Int64)
 import           Data.Ord                          (Down(..))
 import           Data.Hourglass                    (Seconds(..))
 import           Data.IORef
+import           Data.Monoid                       (Sum (..))
+import qualified GHC.Exts.Heap                     as Heap
+import           System.Mem                        (performMajorGC)
 
 import           Database.SQLite.Simple            (Only(..))
 
@@ -30,9 +35,10 @@ import qualified Test.Tasty.QuickCheck             as QC
 
 import           RPKI.AppMonad
 import           RPKI.AppTypes
-import           RPKI.AppState                   (instantToVersion)
+import           RPKI.AppState                   (instantToVersion, nextWorldVersion)
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
+import           RPKI.Resources.Types             (ASN (..))
 import           RPKI.Parse.Parse
 import           RPKI.Reporting
 import           RPKI.Repository
@@ -42,6 +48,12 @@ import           RPKI.Store.Database               (DB(..), Tx(..), roTx, rwTx)
 import qualified RPKI.Store.Database               as DB
 import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.Types
+import           RPKI.Validation.TopDown.Bucket   (BucketKey (..), BucketManifest (..), BucketPPs (..), CaBucket (..), CaEntry (..), TaBuckets (..), Claimant (..),
+                                                   bucketContentHash)
+import           RPKI.BucketIndex                 (BucketIndex, applyBucketChanges, loadBucketIndex, taSummary)
+import           RPKI.Workflow                    (catchUpBucketIndex)
+import qualified Data.Map.Monoidal.Strict          as MonoidalMap
+import           Data.Tuple.Strict
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.Types
 import qualified Data.Text.Encoding                as Text
@@ -56,6 +68,7 @@ databaseGroup = testGroup "SQLite storage tests"
     [ objectStoreGroup
     , repositoryStoreGroup
     , versionStoreGroup
+    , bucketStoreGroup
     , txGroup
     , dbGroup
     , erikStoreGroup
@@ -65,6 +78,7 @@ objectStoreGroup :: TestTree
 objectStoreGroup = testGroup "Object storage test"
     [ dbTestCase "Should order manifests according to their dates" shouldOrderManifests
     , dbTestCase "Should store the content digest of a manifest" shouldStoreManifestContentDigest
+    , dbTestCase "Should pick the locations of many objects as of one of them" shouldPickLocationsOfManyObjects
     , dbTestCase "Should tell what a fetch stored" shouldTellWhatAFetchStored
     , dbTestCase "Should tell whether the objects a manifest lists are stored" shouldTellManifestObjectsStored
     , dbTestCase "Should order manifests by thisTime, not by manifest_number"
@@ -242,6 +256,19 @@ versionStoreGroup = testGroup "Version storage test"
         shouldNotDeleteVersionsBlockedByLaggingTA
     ]
 
+bucketStoreGroup :: TestTree
+bucketStoreGroup = testGroup "Bucket storage test"
+    [ dbTestCase "Should keep the buckets of every version and write only what changed" shouldKeepBucketVersions
+    , dbTestCase "Should write what a partial run validated and delete what it found gone" shouldWritePartialBuckets
+    , dbTestCase "Should keep the change log from what every active TA has seen" shouldPruneChangeLog
+    , dbTestCase "Should refuse the buckets of a TA written by another run since" shouldRefuseStaleBucketWrites
+    , dbTestCase "Should refuse buckets of a version that isn't newer" shouldRefuseOlderBucketVersion
+    , HU.testCase "Should make versions newer than the latest one" shouldMakeNewerVersions
+    , dbTestCase "Should bring the bucket index up to date over versions it skipped" shouldCatchUpBucketIndex
+    , dbTestCase "Should read back what a bucket has as it was written" shouldReadBucketContents
+    , HU.testCase "Should read all buckets again when the version of the index is pruned" shouldReloadPrunedBucketIndex
+    ]
+
 txGroup :: TestTree
 txGroup = testGroup "App transaction test"
     [ dbTestCase "Should rollback App transactions properly" shouldRollbackAppTx
@@ -386,6 +413,30 @@ shouldExpireSupersededObjectUrls io = do
     multi <- roTx db $ \tx -> DB.getMultiLocationShortcutChildren tx
     HU.assertEqual "Only the dual-homed object should still look multi-located"
         (Set.singleton dualHomedKey) multi
+
+
+-- | /api/vrps.csvext reads the locations of all ROAs in batches, and keeps the 
+-- one `pickLocation` would pick of every object
+shouldPickLocationsOfManyObjects :: IO DB -> HU.Assertion
+shouldPickLocationsOfManyObjects io = do
+    db <- io
+    Now now <- thisInstant
+    let version = instantToVersion now
+    objects <- distinctObjects 40
+    keys    <- mapM (\o -> storeAt db o version) objects
+    urls :: [RpkiURL] <- List.nub <$> replicateM 200 (QC.generate QC.arbitrary)
+    -- None, one or several locations, RRDP and rsync ones among them
+    rwTx db $ \tx -> forM_ (zip3 keys (cycle [0, 1, 2, 3 :: Int]) (List.tails urls)) $ \(k, n, us) ->
+        forM_ (take n us) $ \u -> DB.linkObjectToUrl tx u k version
+    locations <- roTx db $ \tx -> fmap (Map.fromList . catMaybes) $ forM keys $ \k -> 
+                    fmap (k, ) <$> DB.getLocationsByKey tx k
+    picked <- roTx db $ \tx -> DB.getPickedLocations tx keys
+    HU.assertEqual "The same locations as one by one" (Map.map pickLocation locations) picked
+    let several = [ NonEmpty.toList $ NESet.toList $ unLocations ls 
+                  | ls <- Map.elems locations, NESet.size (unLocations ls) > 1 ]
+        isRrdp = \case RrdpU _ -> True; RsyncU _ -> False
+    HU.assertBool "Some with several locations, RRDP and rsync ones" $ 
+        any (\us -> any isRrdp us && not (all isRrdp us)) several
 
 
 -- | A TAL legitimately lists the same certificate at several URLs, so a TA
@@ -1074,7 +1125,7 @@ shouldSaveAndGetValidationVersion io = do
         taCount <- QC.choose (1, length taNames)
         let selectedTAs = take taCount taNames
         perTaMap <- QC.vectorOf taCount $ do
-            payloads <- QC.arbitrary
+            payloads <- QC.arbitrary @Payloads
             validationState <- QC.arbitrary
             pure (payloads, validationState)
         pure $ toPerTA $ zip selectedTAs perTaMap
@@ -1082,7 +1133,7 @@ shouldSaveAndGetValidationVersion io = do
     commonVS <- QC.generate QC.arbitrary
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion perTaResults commonVS
+        DB.saveValidationVersion tx worldVersion (snd <$> perTaResults) commonVS
 
     storedValidations <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion
     storedMetrics <- roTx db $ \tx -> DB.getMetricsPerTA tx worldVersion
@@ -1164,15 +1215,15 @@ shouldSaveAndGetValidationVersionFilledWithPastData io = do
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion2 perTa2 commonVS
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) commonVS
 
     rwTx db $ \tx -> do
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion3 perTa3 commonVS
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) commonVS
 
     v1 <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion1
     v2 <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion2
@@ -1217,14 +1268,18 @@ shouldReadValidationOutcomePayloadQueries io = do
     commonVS2 <- QC.generate QC.arbitrary
     commonVS3 <- QC.generate QC.arbitrary
 
+    -- The payloads of every version are in buckets, one per TA here
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS1
+    saveTestPayloads db worldVersion1 (fst <$> perTa1)
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion2 perTa2 commonVS2
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) commonVS2
+    saveTestPayloads db worldVersion2 (fst <$> perTa2)
 
     rwTx db $ \tx ->
-        DB.saveValidationVersion tx worldVersion3 perTa3 commonVS3
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) commonVS3
+    saveTestPayloads db worldVersion3 (fst <$> perTa3)
 
     ripeV2 <- expectJust "Missing ripe data in version 2 fixture" (getForTA perTa2 ripe)
     apnicV1 <- expectJust "Missing apnic data in version 1 fixture" (getForTA perTa1 apnic)
@@ -1241,9 +1296,12 @@ shouldReadValidationOutcomePayloadQueries io = do
         expectedGbrsV3 = Just $ Set.unions $ fmap (gbrs . fst) expectedPerTaV3
         expectedBgpsV3 = Just $ Set.unions $ fmap (bgpCerts . fst) expectedPerTaV3
         expectedSplsV3 = Just $ Set.unions $ fmap (spls . fst) expectedPerTaV3
-        expectedValidationsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
-        expectedMetricsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
-        expectedOutcomesV3 = fmap (\(_, vs) -> (vs ^. typed, vs ^. typed)) expectedPerTaV3
+        -- R6: a TA is its row and what its buckets of the version have
+        withBucket = PerTA $ MonoidalMap.mapWithKey
+                        (\ta (p, vs) -> vs <> payloadBucket ta 1 p ^. #state) (unPerTA expectedPerTaV3)
+        expectedValidationsV3 = fmap (^. typed) withBucket
+        expectedMetricsV3 = fmap (^. typed) withBucket
+        expectedOutcomesV3 = fmap (\vs -> (vs ^. typed, vs ^. typed)) withBucket
         expectedLatestVersionsAll = toPerTA
             [ (ripe, worldVersion2)
             , (apnic, worldVersion1)
@@ -1270,8 +1328,11 @@ shouldReadValidationOutcomePayloadQueries io = do
         roTx db $ \tx -> DB.getValidationOutcomes tx worldVersion3
     latestVersionsAll <- roTx db $ \tx -> DB.getLatestVersions tx
 
-    HU.assertEqual "ROAs should be selected from latest available rows per TA" expectedRoasV3 storedRoasV3
-    HU.assertEqual "VRPs should be derived from latest ROAs per TA" expectedVrpsV3 storedVrpsV3
+    -- A TA without any ROAs has no row with them
+    HU.assertEqual "ROAs should be selected from latest available rows per TA" 
+        (withoutEmpty expectedRoasV3) (withoutEmpty storedRoasV3)
+    HU.assertEqual "VRPs should be derived from latest ROAs per TA" 
+        (withoutEmpty expectedVrpsV3) (withoutEmpty storedVrpsV3)
     HU.assertEqual "VRPs for ripe should come from version 2" (toVrps $ roas $ fst ripeV2) storedVrpsRipeV3
     HU.assertEqual "VRPs for apnic should fallback to version 1" (toVrps $ roas $ fst apnicV1) storedVrpsApnicV3
     HU.assertEqual "VRPs for afrinic should come from version 3" (toVrps $ roas $ fst afrinicV3) storedVrpsAfrinicV3
@@ -1301,9 +1362,11 @@ shouldReadValidationOutcomePayloadQueries io = do
             , (afrinic, afrinicV3)
             ]
         expectedRoasActive = fmap (roas . fst) expectedPerTaActive
-        expectedValidationsActive = fmap (\(_, vs) -> vs ^. typed) expectedPerTaActive
-        expectedMetricsActive = fmap (\(_, vs) -> vs ^. typed) expectedPerTaActive
-        expectedOutcomesActive = fmap (\(_, vs) -> (vs ^. typed, vs ^. typed)) expectedPerTaActive
+        withBucketActive = PerTA $ MonoidalMap.mapWithKey 
+                            (\ta (p, vs) -> vs <> payloadBucket ta 1 p ^. #state) (unPerTA expectedPerTaActive)
+        expectedValidationsActive = fmap (^. typed) withBucketActive
+        expectedMetricsActive = fmap (^. typed) withBucketActive
+        expectedOutcomesActive = fmap (\vs -> (vs ^. typed, vs ^. typed)) withBucketActive
         expectedLatestVersionsActive = toPerTA
             [ (ripe, worldVersion2)
             , (afrinic, worldVersion3)
@@ -1316,7 +1379,8 @@ shouldReadValidationOutcomePayloadQueries io = do
     filteredLatest <- roTx db $ \tx -> DB.getLatestVersions tx
     vrpsApnicInactive <- roTx db $ \tx -> DB.getVrpsForTA tx worldVersion3 apnic
 
-    HU.assertEqual "Inactive TA must be excluded from ROAs" expectedRoasActive filteredRoas
+    HU.assertEqual "Inactive TA must be excluded from ROAs" 
+        (withoutEmpty expectedRoasActive) (withoutEmpty filteredRoas)
     HU.assertEqual "Inactive TA must be excluded from validations" expectedValidationsActive filteredValidations
     HU.assertEqual "Inactive TA must be excluded from metrics" expectedMetricsActive filteredMetrics
     HU.assertEqual "Inactive TA must be excluded from validation outcomes" expectedOutcomesActive filteredOutcomes
@@ -1339,15 +1403,15 @@ shouldOrderAndLinkVersions io = do
     rwTx db $ \tx -> do
         common1 <- QC.generate QC.arbitrary
         perTa1  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion1 perTa1 common1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) common1
 
         common2 <- QC.generate QC.arbitrary
         perTa2  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion2 perTa2 common2
+        DB.saveValidationVersion tx worldVersion2 (snd <$> perTa2) common2
 
         common3 <- QC.generate QC.arbitrary
         perTa3  <- QC.generate $ generatePerTa taNames
-        DB.saveValidationVersion tx worldVersion3 perTa3 common3
+        DB.saveValidationVersion tx worldVersion3 (snd <$> perTa3) common3
 
     versions <- roTx db $ \tx -> DB.versionsBackwards tx
     HU.assertEqual "Expected 3 stored versions" 3 (length versions)
@@ -1377,7 +1441,7 @@ shouldDeleteValidationVersionData io = do
     let slurm = mempty
 
     rwTx db $ \tx -> do
-        DB.saveValidationVersion tx worldVersion perTa commonVS
+        DB.saveValidationVersion tx worldVersion (snd <$> perTa) commonVS
         DB.saveSlurm tx worldVersion slurm
 
     -- sanity check before delete
@@ -1413,7 +1477,7 @@ shouldDeleteOldestVersionsOnceEveryTAHasEnoughRealData io = do
     forM_ versions $ \wv -> rwTx db $ \tx -> do
         perTa <- QC.generate $ generatePerTa taNames
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx wv perTa commonVS
+        DB.saveValidationVersion tx wv (snd <$> perTa) commonVS
 
     deleted <- rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
 
@@ -1444,12 +1508,12 @@ shouldNotDeleteVersionsBlockedByLaggingTA io = do
     rwTx db $ \tx -> do
         perTa1 <- QC.generate $ generatePerTa taNames
         commonVS1 <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx worldVersion1 perTa1 commonVS1
+        DB.saveValidationVersion tx worldVersion1 (snd <$> perTa1) commonVS1
 
     forM_ (drop 1 versions) $ \wv -> rwTx db $ \tx -> do
         perTa <- QC.generate $ generatePerTa [ripe]
         commonVS <- QC.generate QC.arbitrary
-        DB.saveValidationVersion tx wv perTa commonVS
+        DB.saveValidationVersion tx wv (snd <$> perTa) commonVS
 
     deleted <- rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
 
@@ -1460,13 +1524,351 @@ shouldNotDeleteVersionsBlockedByLaggingTA io = do
         (worldVersion1 `elem` remaining)
 
 
+-- | §3.5: rows of a version, the changes after a version, and pruning.
+shouldKeepBucketVersions :: IO DB -> HU.Assertion
+shouldKeepBucketVersions io = do
+    db <- io
+    let ripe = TaName "ripe"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        v3 = asVersion 300
+        v4 = asVersion 400
+        a = testBucket ripe 1
+        b = testBucket ripe 2
+        c = testBucket ripe 3
+        rowCount = roTx db $ \(Tx conn) ->
+            sum . map fromOnly <$> SQLite.query_ conn "SELECT COUNT(*) FROM ca_buckets" :: IO Int
+        bucketsAt v = Map.map (\(T2 validFrom h) -> (validFrom, h)) <$> roTx db (\tx -> DB.getBucketHashesAt tx v)
+        entry v bucket = (bucket 1 ^. #key, (v, bucket 1 ^. #contentHash))
+        changesSince v = roTx db $ \tx -> fmap summary <$> DB.getBucketChangesSince tx v
+        summary ch = (Set.fromList [ (k, h) | (k, h, _, _) <- ch ^. #changed ], ch ^. #deleted, ch ^. #upTo)
+
+    -- Only the buckets of the active TAs are read
+    seedActiveTaNames db [ripe]
+
+    saveTestBuckets db v1 ripe [a 1, b 1] >>= HU.assertEqual "All new" (DB.SavedBuckets 2 0 [])
+    saveTestBuckets db v2 ripe [a 1, b 2, c 1] >>= HU.assertEqual "A changed and a new one" (DB.SavedBuckets 2 1 [])
+    saveTestBuckets db v3 ripe [a 1, c 1] >>= HU.assertEqual "One is gone" (DB.SavedBuckets 0 1 [])
+    saveTestBuckets db v4 ripe [a 1, c 1] >>= HU.assertEqual "Nothing changed" (DB.SavedBuckets 0 0 [])
+    rowCount >>= HU.assertEqual "No row for an unchanged bucket" 4
+
+    bucketsAt v1 >>= HU.assertEqual "The first version" (Map.fromList [entry v1 a, entry v1 b])
+    bucketsAt v2 >>= HU.assertEqual "The second version"
+        (Map.fromList [entry v1 a, (b 2 ^. #key, (v2, b 2 ^. #contentHash)), entry v2 c])
+    bucketsAt v3 >>= HU.assertEqual "The third version" (Map.fromList [entry v1 a, entry v2 c])
+
+    changesSince (Just v1) >>= HU.assertEqual "Changed after the first version"
+        (Just (Set.fromList [(c 1 ^. #key, c 1 ^. #contentHash)], [b 1 ^. #key], Just v4))
+    changesSince (Just v3) >>= HU.assertEqual "Nothing after the last one" (Just (mempty, [], Just v4))
+    changesSince Nothing >>= HU.assertEqual "All the current ones without a version"
+        (Just (Set.fromList [(a 1 ^. #key, a 1 ^. #contentHash), (c 1 ^. #key, c 1 ^. #contentHash)], [], Just v4))
+
+    -- Versions from v2 on are kept, the content of b that v2 replaced isn't needed
+    rwTx db $ \tx -> DB.deleteClosedBuckets tx v2
+    rowCount >>= HU.assertEqual "Only the replaced row is gone" 3
+    bucketsAt v2 >>= HU.assertEqual "The second version is still there"
+        (Map.fromList [entry v1 a, (b 2 ^. #key, (v2, b 2 ^. #contentHash)), entry v2 c])
+    bucketsAt v3 >>= HU.assertEqual "The third version too" (Map.fromList [entry v1 a, entry v2 c])
+
+
+-- | C2: the index of the main process applies what changed after the version
+-- it has, whichever versions it didn't apply on the way.
+shouldCatchUpBucketIndex :: IO DB -> HU.Assertion
+shouldCatchUpBucketIndex io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        v3 = asVersion 300
+        changesSince since = roTx db (\tx -> DB.getBucketChangesSince tx since) >>=
+                                maybe (HU.assertFailure "No changes" >> pure (DB.BucketChanges [] [] [] Nothing)) pure
+        rows c = [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
+        bucketOf ta n = payloadBucket ta n <$> QC.generate QC.arbitrary
+    seedActiveTaNames db [ripe, apnic]
+
+    [ripe1, ripe2, apnic1] <- sequence [bucketOf ripe 1, bucketOf ripe 2, bucketOf apnic 1]
+    void $ saveTestBuckets db v1 ripe [ripe1, ripe2]
+    void $ saveTestBuckets db v1 apnic [apnic1]
+    atV1 <- changesSince Nothing
+    let index1 = loadBucketIndex (atV1 ^. #upTo) (rows atV1)
+    unevaluatedSlices index1 >>= HU.assertEqual "Every slice of a loaded index is evaluated" 0
+
+    -- v2 changes a bucket, v3 deletes one and adds one; the index skips v2
+    [ripe1', ripe3] <- sequence [bucketOf ripe 1, bucketOf ripe 3]
+    void $ saveTestBuckets db v2 ripe [ripe1', ripe2]
+    void $ saveTestBuckets db v3 ripe [ripe1', ripe3]
+    sinceV1 <- changesSince (Just v1)
+    let (index3, changedTas) = applyBucketChanges (sinceV1 ^. #upTo) (rows sinceV1) (sinceV1 ^. #deleted) (sinceV1 ^. #replaced) index1
+    unevaluatedSlices index3 >>= HU.assertEqual "And of one brought up to date" 0
+
+    current <- changesSince Nothing
+    HU.assertEqual "The same as loading the current buckets" 
+        (loadBucketIndex (current ^. #upTo) (rows current)) index3
+    HU.assertBool "With publication points and metrics added up"
+        (any (\t -> not (Map.null $ t ^. #fetcheables) && not (null $ t ^. #metricsByRepository)) 
+             (index3 ^. #totals))
+    HU.assertEqual "Only ripe changed" (Set.singleton ripe) changedTas
+    HU.assertEqual "Up to the last version" (Just v3) (index3 ^. #version)
+    HU.assertEqual "The objects of a TA are the ones of its buckets, for the limits of a TA" 
+        (Sum 2, Sum 1) (taSummary index3 ripe ^. #objectCount, taSummary index3 apnic ^. #objectCount)
+
+-- | The safety net (Phase 4) tells a bucket with other content from one built
+-- from another manifest by what is stored
+shouldReadBucketContents :: IO DB -> HU.Assertion
+shouldReadBucketContents io = do
+    db <- io
+    let ripe = TaName "ripe"
+        v1 = asVersion 100
+        ski n = SKI $ mkKI $ BS.replicate 20 n
+    seedActiveTaNames db [ripe]
+    [b1, b2] <- sequence [ payloadBucket ripe n <$> QC.generate QC.arbitrary | n <- [1, 2] ]
+    void $ saveTestBuckets db v1 ripe [b1, b2]
+    stored <- roTx db $ \tx -> DB.getBucketContents tx ripe [ski 1, ski 2, ski 3]
+    HU.assertEqual "The same as written, nothing for a key without a bucket"
+        (Map.fromList [(ski 1, DB.bucketContent b1), (ski 2, DB.bucketContent b2)]) stored
+    let rebuilt = b1 & #manifest ?~ BucketManifest (objectKey_ 7) (objectKey_ 8) (U.sha256s "m") (U.sha256s "c")
+                     & #objectCount .~ 5
+                     & #entry . #viaShortcut %~ not
+        objectKey_ = ObjectKey . asKey
+    HU.assertEqual "Built from another manifest, entered another way, the same content" 
+        (DB.bucketContent b1) (DB.bucketContent rebuilt)
+    HU.assertBool "Other payloads, other content" $ 
+        DB.bucketContent b1 /= DB.bucketContent (b1 & #payloads .~ (b2 ^. #payloads))
+        || b1 ^. #payloads == b2 ^. #payloads
+
+
+-- | The slices of an index that are still to be computed. One of them keeps
+-- the bucket it's to be computed from, with the bucket's VRPs.
+unevaluatedSlices :: BucketIndex -> IO Int
+unevaluatedSlices index = do
+    void $ evaluate index
+    -- Until a GC, an evaluated value can be behind an indirection
+    performMajorGC
+    fmap (length . filter not) $
+        forM (concatMap Map.elems $ Map.elems $ index ^. #buckets) $ \slice ->
+            Heap.getClosureData slice <&> \case
+                Heap.ConstrClosure {} -> True
+                _                     -> False
+
+-- | C2: what was deleted after a pruned version may be gone, so an index that
+-- old reads all the current buckets again.
+shouldReloadPrunedBucketIndex :: HU.Assertion
+shouldReloadPrunedBucketIndex =
+    withTestContext $ \appContext -> do
+        db <- readTVarIO $ appContext ^. #database
+        let ripe = TaName "ripe"
+            version n = asVersion (n * 100)
+            save n = do
+                rwTx db $ \tx -> DB.saveValidationVersion tx (version n) (toPerTA [(ripe, mempty)]) mempty
+                bucket <- payloadBucket ripe 1 <$> QC.generate QC.arbitrary
+                void $ saveTestBuckets db (version n) ripe [bucket]
+        seedActiveTaNames db [ripe]
+
+        save 1
+        (index1, _) <- catchUpBucketIndex appContext
+        HU.assertEqual "Loaded at the first version" (Just $ version 1) (index1 ^. #version)
+
+        mapM_ save [2 .. 5]
+        -- Keeps the last two versions
+        void $ rwTx db $ \tx -> DB.deleteOldestVersionsIfNeeded tx 2
+        roTx db (\tx -> DB.getBucketChangesSince tx (Just $ version 1)) >>=
+            HU.assertEqual "What changed after it can't be told" Nothing
+
+        (index5, changedTas) <- catchUpBucketIndex appContext
+        Just current <- roTx db $ \tx -> DB.getBucketChangesSince tx Nothing
+        HU.assertEqual "All the current buckets are read again"
+            (loadBucketIndex (current ^. #upTo) [ (k, p, s) | (k, _, p, s) <- current ^. #changed ]) index5
+        HU.assertEqual "Up to the last version" (Just $ version 5) (index5 ^. #version)
+        HU.assertEqual "Ripe changed" (Set.singleton ripe) changedTas
+
+
+-- | C3: a run writes the buckets of a TA as a change from what they were when
+-- it started. If another run wrote them since, it's left out for that TA.
+shouldRefuseStaleBucketWrites :: IO DB -> HU.Assertion
+shouldRefuseStaleBucketWrites io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        v1 = asVersion 100
+        v2 = asVersion 200
+        heads = roTx db $ \(Tx conn) ->
+            SQLite.query_ conn "SELECT ta_name, version FROM ta_sync ORDER BY ta_name" :: IO [(Text.Text, WorldVersion)]
+
+    staleBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
+    saved1 <- rwTx db $ \tx -> DB.saveBuckets tx v1 $ DB.prepareBucketWrites staleBases mempty $
+                Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 1], mempty)), (apnic, (AllBuckets [testBucket apnic 1 1], mempty))]
+    HU.assertEqual "Both are written" (DB.SavedBuckets 2 0 []) saved1
+
+    -- The base of ripe is stale, apnic's is fresh
+    freshBases <- roTx db $ \tx -> DB.getCurrentBuckets tx [apnic] mempty
+    saved2 <- rwTx db $ \tx -> DB.saveBuckets tx v2 $ DB.prepareBucketWrites (freshBases <> staleBases) mempty $
+                Map.fromList [(ripe, (AllBuckets [testBucket ripe 1 2], mempty)), (apnic, (AllBuckets [testBucket apnic 1 2], mempty))]
+    HU.assertEqual "Ripe is refused, apnic is written" (DB.SavedBuckets 1 1 [ripe]) saved2
+    heads >>= HU.assertEqual "Only apnic moves on" [("apnic", v2), ("ripe", v1)]
+
+
+-- | A partial run writes the buckets it validated and deletes the ones it 
+-- found gone. The others stay, and they're read back with their details.
+shouldWritePartialBuckets :: IO DB -> HU.Assertion
+shouldWritePartialBuckets io = do
+    db <- io
+    let ripe = TaName "ripe"
+        skiOf n = testBucket ripe n 1 ^. #key . #ski
+        claimant = Claimant (skiOf 2) (ObjectKey $ asKey 77) (skiOf 1)
+    void $ saveTestBuckets db (asVersion 100) ripe [testBucket ripe 1 1, testBucket ripe 2 1, testBucket ripe 3 1]
+
+    bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
+    HU.assertEqual "A partial run reads the buckets it needs when it needs them"
+        (Just mempty) ((^. #buckets) <$> Map.lookup ripe bases)
+    -- 1 is validated and the same, 2 is validated and changes, 3 is gone and
+    -- 4 was never there
+    saved <- rwTx db $ \tx -> DB.saveBuckets tx (asVersion 200) $ DB.prepareBucketWrites bases mempty $
+                Map.singleton ripe (SomeBuckets [testBucket ripe 1 1, testBucket ripe 2 2]
+                                                (Set.fromList [skiOf 3, skiOf 4])
+                                                (Map.fromList [ (skiOf 1, testBucket ripe 1 1 ^. #contentHash),
+                                                                (skiOf 2, testBucket ripe 2 1 ^. #contentHash) ]),
+                                    Set.singleton claimant)
+    HU.assertEqual "One written, two closed" (DB.SavedBuckets 1 2 []) saved
+
+    buckets <- roTx db $ \tx -> DB.getStoredBuckets tx ripe $ map skiOf [1 .. 5]
+    HU.assertEqual "1 and 2 are left" [skiOf 1, skiOf 2] (Map.keys buckets)
+    current <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] (Set.singleton ripe)
+    HU.assertEqual "With their details"
+        (Just $ testBucket ripe 2 2 ^. #entry)
+        ((^. #entry) <$> ((^. #details) =<< Map.lookup (skiOf 2) buckets))
+    HU.assertEqual "And their hashes"
+        (Just $ testBucket ripe 2 2 ^. #contentHash)
+        ((^. #contentHash) <$> Map.lookup (skiOf 2) buckets)
+    HU.assertEqual "And the claimants of the TA"
+        (Just $ Set.singleton claimant) ((^. #claimants) <$> Map.lookup ripe current)
+    -- The next change of a test bucket is its number of ROAs
+    roTx db (\tx -> DB.getDueBuckets tx ripe (Instant 0)) >>= HU.assertEqual "None is due yet" mempty
+    roTx db (\tx -> DB.getDueBuckets tx ripe (Instant 1)) >>= 
+        HU.assertEqual "Then both are" (Set.fromList [skiOf 1, skiOf 2])
+
+    withoutDetails <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe] mempty
+    HU.assertEqual "A run of the whole TA reads all of them, without the details"
+        [Nothing, Nothing] 
+        (map (^. #details) $ Map.elems $ maybe mempty (^. #buckets) $ Map.lookup ripe withoutDetails)
+    children <- roTx db $ \tx -> DB.getStoredChildren tx ripe (skiOf 1)
+    HU.assertEqual "None is under another one" mempty children
+    root <- roTx db $ \tx -> DB.getRootBucket tx ripe
+    HU.assertEqual "Every one is a root, one of them is taken" True (fmap fst root `elem` map Just [skiOf 1, skiOf 2])
+
+
+-- | Decision 6: a run says how far the log is in the buckets of its TAs, and
+-- the log is needed from what the active TA furthest behind has seen
+shouldPruneChangeLog :: IO DB -> HU.Assertion
+shouldPruneChangeLog io = do
+    db <- io
+    let ripe  = TaName "ripe"
+        apnic = TaName "apnic"
+        logged = roTx db $ \(Tx conn) ->
+            map fromOnly <$> (SQLite.query_ conn "SELECT seq FROM object_changes ORDER BY seq" :: IO [Only Int64])
+        save version seen = do 
+            bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
+            rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases seen $
+                Map.fromList [ (ta, (AllBuckets [testBucket ta 1 1], mempty)) | ta <- [ripe, apnic] ]
+    rwTx db $ \(Tx conn) -> do
+        forM_ [ripe, apnic] $ \ta -> 
+            SQLite.execute conn "INSERT INTO trust_anchors (ta_name, data) VALUES (?, x'00')" (Only $ unTaName ta)
+        forM_ [1 :: Int .. 3] $ \_ ->
+            SQLite.execute_ conn "INSERT INTO object_changes (aki, kind) VALUES (x'01', 0)"
+    head3 <- roTx db DB.getChangeLogHead
+    HU.assertEqual "The head of the log" 3 head3
+
+    void $ save (asVersion 100) $ Map.fromList [(ripe, 3), (apnic, 1)]
+    logged >>= HU.assertEqual "What apnic hasn't seen is kept" [2, 3]
+    seen <- roTx db $ \tx -> DB.getCurrentBuckets tx [ripe, apnic] mempty
+    HU.assertEqual "How far each TA is" 
+        (Map.fromList [(ripe, 3), (apnic, 1)]) (Map.map (^. #seenSeq) seen)
+
+    -- A TA the run doesn't say anything about stays where it was
+    void $ save (asVersion 200) $ Map.fromList [(ripe, 3)]
+    logged >>= HU.assertEqual "Still" [2, 3]
+    void $ save (asVersion 300) $ Map.fromList [(apnic, 3)]
+    logged >>= HU.assertEqual "Both have seen all of it" []
+    roTx db DB.getChangeLogHead >>= HU.assertEqual "The head stays" 3
+
+
+shouldRefuseOlderBucketVersion :: IO DB -> HU.Assertion
+shouldRefuseOlderBucketVersion io = do
+    db <- io
+    let ripe = TaName "ripe"
+    saveTestBuckets db (asVersion 200) ripe [testBucket ripe 1 1] >>=
+        HU.assertEqual "Written" (DB.SavedBuckets 1 0 [])
+    saveTestBuckets db (asVersion 100) ripe [testBucket ripe 1 2] >>=
+        HU.assertEqual "An older version is refused" (DB.SavedBuckets 0 0 [ripe])
+    saveTestBuckets db (asVersion 200) ripe [testBucket ripe 1 2] >>=
+        HU.assertEqual "The same one too" (DB.SavedBuckets 0 0 [ripe])
+
+
+-- | C3: a clock that is behind doesn't give an older version
+shouldMakeNewerVersions :: HU.Assertion
+shouldMakeNewerVersions = do
+    HU.assertEqual "The clock without a version" (asVersion 500) (nextWorldVersion Nothing (Instant 500))
+    HU.assertEqual "The clock ahead of the latest version"
+        (asVersion 500) (nextWorldVersion (Just $ asVersion 400) (Instant 500))
+    HU.assertEqual "The clock behind the latest version"
+        (asVersion 1001) (nextWorldVersion (Just $ asVersion 1000) (Instant 500))
+
+
+-- | A bucket with the n-th SKI and a ROA that depends on `content`
+testBucket :: TaName -> Int -> Int64 -> CaBucket
+testBucket taName n content = payloadBucket taName n $
+    mempty & #roas .~ Roas (MonoidalMap.singleton (ObjectKey $ asKey content) (VrpsPerAs (ASN 64496) [] []))
+
+-- | The payloads of TAs, each in a bucket of its own
+saveTestPayloads :: DB -> WorldVersion -> PerTA Payloads -> IO ()
+saveTestPayloads db version payloads = do
+    let taNames = map fst $ perTA payloads
+    bases <- roTx db $ \tx -> DB.getCurrentBuckets tx taNames mempty
+    void $ rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases mempty $
+        Map.fromList [ (taName, (AllBuckets [payloadBucket taName 1 p], mempty)) | (taName, p) <- perTA payloads ]
+
+withoutEmpty :: (Eq a, Monoid a) => PerTA a -> PerTA a
+withoutEmpty (PerTA m) = PerTA $ MonoidalMap.filter (/= mempty) m
+
+-- | Its publication points, pending CAs, metrics and next change follow the
+-- payloads, so that the main process has something to add up (§3.6)
+payloadBucket :: TaName -> Int -> Payloads -> CaBucket
+payloadBucket taName n payloads = bucket & #contentHash .~ bucketContentHash bucket
+  where
+    bucket = CaBucket {
+        key         = BucketKey taName (SKI $ mkKI $ BS.replicate 20 (fromIntegral n)),
+        entry       = CaEntry (ObjectKey $ asKey $ fromIntegral n) Nothing 1 (newScopes "test") Nothing False False,
+        manifest    = Nothing,
+        payloads    = payloads,
+        state       = mempty & #topDownMetric . #validationMetrics .~ MetricMap (MonoidalMap.singleton
+                            (Scope (PPFocus repository NonEmpty.:| [TAFocus $ unTaName taName]))
+                            (mempty & #validRoaNumber .~ Count (fromIntegral roaCount))),
+        pps         = BucketPPs (Fetcheables $ MonoidalMap.singleton repository $
+                                    if even roaCount then mempty else Set.singleton shared)
+                                (Set.singleton $ RsyncURL (RsyncHost (RsyncHostName $ Text.pack $ "host" <> show n) Nothing) [])
+                                (roaCount `mod` 2),
+        nextChange  = EarliestValidityChange $ Instant $ fromIntegral roaCount,
+        objectCount = 1,
+        contentHash = Hash mempty
+    }
+    roaCount = MonoidalMap.size $ unRoas $ payloads ^. #roas
+    -- Two buckets can share a repository, a fallback of every other one
+    repository = RrdpU $ RrdpURL $ URI $ Text.pack $ "https://rrdp" <> show (n `mod` 2) <> ".example.net/n.xml"
+    shared     = RrdpU $ RrdpURL $ URI "https://shared.example.net/n.xml"
+
+saveTestBuckets :: DB -> WorldVersion -> TaName -> [CaBucket] -> IO DB.SavedBuckets
+saveTestBuckets db version taName buckets = do
+    bases <- roTx db $ \tx -> DB.getCurrentBuckets tx [taName] mempty
+    rwTx db $ \tx -> DB.saveBuckets tx version $ DB.prepareBucketWrites bases mempty $ Map.singleton taName (AllBuckets buckets, mempty)
+
+
 newVersions :: Int -> IO [WorldVersion]
 newVersions n = forM [1 .. n] $ \i -> do
     when (i > 1) $ threadDelay 10_000
     newVersion
 
 
-generatePerTa :: (QC.Arbitrary a, QC.Arbitrary b) => [TaName] -> QC.Gen (PerTA (a, b))
+generatePerTa :: [TaName] -> QC.Gen (PerTA (Payloads, ValidationState))
 generatePerTa taNames = do
     perTaMap <- QC.vectorOf (length taNames) $ do
         payloads <- QC.arbitrary

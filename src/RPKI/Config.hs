@@ -179,6 +179,11 @@ data ValidationConfig = ValidationConfig {
         validationRFC                  :: ValidationRFC,
         validationAlgorithm            :: ValidationAlgorithm,
 
+        -- Whether a TA can be validated in part: the CAs that changed, and 
+        -- the ones whose objects expire or become valid (PER-CA-REVALIDATION.md).
+        -- Without it, every validation is of the whole TA.
+        partialValidation              :: Bool,
+
         minimalRevalidationInterval :: Seconds
     }
     deriving stock (Eq, Ord, Show, Generic)
@@ -353,6 +358,7 @@ defaultConfig = Config {
         maxTaRepositories              = 1000,
         validationRFC                  = StrictRFC,
         validationAlgorithm            = FullEveryIteration,
+        partialValidation              = True,
         minimalRevalidationInterval    = Seconds 30
     },
     fetchIntervalConfig = FetchIntervalConfig {

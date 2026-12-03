@@ -186,6 +186,7 @@ shortcutMeta notBefore notAfter = DB.MftShortcutMeta {
         notAfter       = notAfter,
         serial         = Serial 1,
         manifestNumber = Serial 1,
-        crlShortcut    = CrlShortcut (ObjectKey $ asKey 2) notBefore notAfter,
-        hasIssues      = False
+        crlShortcut    = CrlShortcut (ObjectKey $ asKey 2) notBefore notAfter (Hash mempty),
+        hasIssues      = False,
+        contentDigest  = Hash mempty
     }

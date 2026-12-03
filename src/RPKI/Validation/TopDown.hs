@@ -12,6 +12,10 @@ module RPKI.Validation.TopDown (
     becomingValid,
     validateManifests,
     validateCa,
+    validatePartially,
+    validateRounds,
+    RunKind(..),
+    RunOutcome(..),
     refreshTaCertificate,
     TroubledChildLoadPath(..),
     resolveTroubledChildByKey,
@@ -44,7 +48,6 @@ import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Monoid                      (Sum (..))
-import           Data.Monoid.Generic
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import           Data.String.Interpolate.IsString
@@ -80,7 +83,9 @@ import           RPKI.Validation.Crypto
 import           RPKI.Validation.Types
 import           RPKI.Validation.ObjectValidation
 import           RPKI.Validation.ResourceValidation
+import           RPKI.Validation.TopDown.Bucket
 import           RPKI.Validation.TopDown.Context
+import           RPKI.Validation.TopDown.Partial
 import           RPKI.Validation.TopDown.Shortcuts
 import           RPKI.Validation.TopDown.TaCert
 
@@ -120,6 +125,11 @@ The idea behind shortcuts is as follows:
 
 -}
 
+-- | What validating a TA gives. Its publication points, pending CAs and when
+-- it changes next are in its buckets, the main process puts them together 
+-- (§3.6). Here are only the ones of what wasn't put into a bucket: what the 
+-- TA certificate's validation found, everything if the TA's validation failed, 
+-- or what a run that timed out got to.
 data TopDownResult = TopDownResult {
         payloads               :: Payloads,
         roas                   :: Roas,
@@ -133,14 +143,21 @@ data TopDownResult = TopDownResult {
         snapshotCandidates     :: MonoidalMap.MonoidalMap RrdpURL (Set Text),
         -- | CAs that nothing had been fetched for, with publication points
         -- that hadn't been tried yet
-        pendingCas             :: Sum Int
+        pendingCas             :: Sum Int,
+        -- | The buckets of the CAs, the payloads and the validations above are
+        -- put together from them (R6). Decision 2: Nothing if the TA didn't 
+        -- finish, then its stored buckets stay; none if its validation failed.
+        buckets                :: Maybe TaBuckets,
+        -- | Certificates waiting for keys that others have (§3.3)
+        claimants              :: Set Claimant,
+        -- | The run went through the whole TA, and it's in the buckets as it 
+        -- is now. Only such a run moves the TA's periodic validation (Phase 4).
+        validatedWhole         :: Bool
     }
     deriving stock (Show, Eq, Ord, Generic)    
-    deriving Semigroup via GenericSemigroup TopDownResult
-    deriving Monoid    via GenericMonoid TopDownResult
 
 fromValidations :: ValidationState -> TopDownResult
-fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty
+fromValidations vs = TopDownResult mempty mempty vs mempty mempty mempty mempty mempty Nothing mempty False
 
 data TroubledChildLoadPath = TroubledFromParsed | TroubledFromOriginal
     deriving stock (Show, Eq, Ord, Generic)
@@ -149,9 +166,13 @@ data TroubledChildLoadPath = TroubledFromParsed | TroubledFromOriginal
 -- Validates a bunch of TAs starting from their TALs.  
 validateMultipleTAs :: AppContext
                     -> WorldVersion
+                    -- | The current buckets of the TAs, as the run reads them at its start
+                    -> Map TaName DB.BucketBase
+                    -- | How to validate each TA, the ones that aren't here are validated whole
+                    -> Map TaName RevalidationScope
                     -> [TAL]
                     -> IO (Map TaName TopDownResult)
-validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
+validateMultipleTAs appContext@AppContext {..} worldVersion bucketBases scopes tals = do
     -- All the TAs are validated by one pool of workers (see `WorkPool`), one on 
     -- every capability. The writer of manifest shortcuts, the only thread writing
     -- to the database here, gets an extra capability of its own.
@@ -171,17 +192,45 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
         multiLocationKeys <- roTxT database DB.getMultiLocationShortcutChildren
         workPool <- newWorkPool
         allTas <- newAllTasTopDownContext worldVersion publicationPoints shortcutQueue multiLocationKeys workPool
-        withWorkers workPool workerCaps (validateThem allTas)
-            `IOExc.finally` 
-            applyValidationSideEffects appContext allTas
+        results <- withWorkers workPool workerCaps (validateThem allTas)
+                    `IOExc.onException` applyValidationSideEffects appContext allTas True
+        -- Marking rewrites the whole map of what was used when, that's most of 
+        -- what a run of a few CAs would cost. The objects a partial run visits 
+        -- are visited by the next run of the whole TA too, and until the cache 
+        -- cleanup goes by the buckets (Phase 5.1), such a run has to come more 
+        -- often than `shortLivedCacheLifeTime` anyway.
+        applyValidationSideEffects appContext allTas $ not $ all ranPartly results
+        pure results
+
+    ranPartly r = case r ^. #buckets of
+        Just SomeBuckets {} -> True
+        _                      -> False
     
     validateThem allTas = do
         tas <- forM tals $ \tal -> do
-            topDownContext <- newTopDownContext (getTaName tal) allTas
+            let taName = getTaName tal
+                scope  = Map.findWithDefault WholeTa taName scopes
+                base   = Map.lookup taName bucketBases
+            -- §3.4, step 1: a partial run reads the buckets it needs
+            stored <- case scope of
+                WholeTa   -> pure $ storedFromMap $ maybe mempty (^. #buckets) base
+                SomeCas _ -> storedFromDb
+                    (\k -> Map.lookup k <$> roTxT database (\tx -> DB.getStoredBuckets tx taName [k]))
+                    (\k -> roTxT database $ \tx -> DB.getStoredChildren tx taName k)
+                    (roTxT database $ \tx -> DB.getRootBucket tx taName)
+                    (roTxT database $ \tx -> 
+                        maybe mempty (Map.map (.contentHash) . (^. #buckets)) . Map.lookup taName 
+                            <$> DB.getCurrentBuckets tx [taName] mempty)
+            topDownContext <- (& #storedBuckets .~ stored) <$> newTopDownContext taName allTas
             task <- submitTask (allTas ^. #workPool) $ do
                 (r@TopDownResult{ payloads = Payloads {..}}, elapsed) <- timedMS $
-                        validateTA appContext tal topDownContext
-                logInfo logger [i|Validated TA '#{getTaName tal}', got #{estimateVrpCountRoas roas} VRPs, took #{elapsed}ms|]
+                        validateTA appContext tal scope (maybe mempty (^. #claimants) base) topDownContext
+                case r ^. #buckets of 
+                    Just (SomeBuckets validated gone _) ->
+                        logInfo logger $ [i|Validated #{length validated} CA(s) of TA '#{taName}', |] <> 
+                                         [i|#{Set.size gone} gone, took #{elapsed}ms|]
+                    _ -> 
+                        logInfo logger [i|Validated TA '#{taName}', got #{estimateVrpCountRoas roas} VRPs, took #{elapsed}ms|]
                 pure r
             pure (tal, topDownContext, task)
 
@@ -201,70 +250,95 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
         logError logger [i|Validation for TA #{taName} did not finish within #{maxDuration} and was interrupted.|]
         (_, validations) <- runValidatorIO (taScopes taName) $ 
                                 (appError $ ValidationE $ ValidationTimeout maxDuration :: Eff AppEffects ())
-        (discoveredRepositories, rsyncPublicationPoints, snapshotCandidates, pendingCas) <- atomically $ (,,,)
+        (discoveredRepositories, rsyncPublicationPoints, snapshotCandidates) <- atomically $ (,,)
             <$> readTVar (topDownContext ^. #fetcheables)
             <*> readTVar (topDownContext ^. #rsyncPublicationPoints)
             <*> readTVar (topDownContext ^. #snapshotCandidates)
-            <*> readTVar (topDownContext ^. #pendingCas)
+        -- Decision 2: the buckets stay, and they have the pending CAs
         pure $ fromValidations validations 
                 & #discoveredRepositories .~ discoveredRepositories
                 & #rsyncPublicationPoints .~ rsyncPublicationPoints
                 & #snapshotCandidates .~ snapshotCandidates
-                & #pendingCas .~ Sum pendingCas
 
     maxDuration = config ^. typed @SystemConfig . #validationWorkerLimits . #workerTimeout
 
 --
 validateTA :: AppContext
             -> TAL
+            -> RevalidationScope
+            -- | The certificates waiting for keys, as the run read them at its start
+            -> Set Claimant
             -> TopDownContext
             -> IO TopDownResult
-validateTA appContext@AppContext{..} tal topDownContext = do
-    (r, topDownValidations) <- runValidatorIO (taScopes taName) validateFromTAL
+validateTA appContext tal scope storedClaimants topDownContext = do
+    -- R5: what isn't in any bucket is of the TA
+    (r, taValidations) <- runValidatorIO (taScopes taName) validateFromTAL
 
-    (discoveredRepositories, rsyncPublicationPoints, earliestNotValidAfter, snapshotCandidates, pendingCas) <-
-        atomically $ (,,,,) <$>
-            readTVar (topDownContext ^. #fetcheables) <*>
-            readTVar (topDownContext ^. #rsyncPublicationPoints) <*>
-            readTVar (topDownContext ^. #earliestNotValidAfter) <*>
-            readTVar (topDownContext ^. #snapshotCandidates) <*>
-            (Sum <$> readTVar (topDownContext ^. #pendingCas))
-
-    -- An object that's not valid yet is used once it becomes valid, 
-    -- that's as much of a change as an object that expires
-    let earliestValidityChange = earliestNotValidAfter <> becomingValid (topDownValidations ^. typed)
-
-    logDebug logger [i|Earliest #{taName}, earliestValidityChange=#{earliestValidityChange}|]
-
-    when (getSum pendingCas > 0) $
-        logDebug logger [i|#{taName}: #{getSum pendingCas} CA(s) with nothing fetched and publication points not tried yet.|]
+    (earliestNotValidAfter, snapshotCandidates) <- atomically $ (,) 
+        <$> readTVar (topDownContext ^. #bucket . #nextChange)
+        <*> readTVar (topDownContext ^. #snapshotCandidates)
 
     case r of
-        Left _ -> 
-            pure $ fromValidations topDownValidations 
+        Left _ -> do
+            (discoveredRepositories, rsyncPublicationPoints, pendingCas) <- atomically $ (,,)
+                <$> readTVar (topDownContext ^. #fetcheables)
+                <*> readTVar (topDownContext ^. #rsyncPublicationPoints)
+                <*> (Sum <$> readTVar (topDownContext ^. #pendingCas))
+            buckets <- readIORef $ topDownContext ^. #buckets
+            pure $ fromValidations (taValidations <> foldMap (.state) buckets)
                     & #discoveredRepositories .~ discoveredRepositories
                     & #rsyncPublicationPoints .~ rsyncPublicationPoints
-                    & #earliestValidityChange .~ earliestValidityChange
+                    & #earliestValidityChange .~ (earliestNotValidAfter 
+                                                    <> becomingValid (taValidations ^. typed)
+                                                    <> foldMap (.nextChange) buckets)
                     & #snapshotCandidates .~ snapshotCandidates
                     & #pendingCas .~ pendingCas
-        Right _ -> do     
-            let builder = topDownContext ^. #payloadBuilder
-            vrps     <- readIORef $ builder ^. #vrps 
-            aspas    <- fmap Set.fromList $ readIORef $ builder ^. #aspas 
-            gbrs     <- fmap Set.fromList $ readIORef $ builder ^. #gbrs 
-            bgpCerts <- fmap Set.fromList $ readIORef $ builder ^. #bgpCerts    
+                    -- Decision 2: a TA whose validation failed has no payloads, as
+                    -- before buckets, so it has no buckets. What they reported is
+                    -- in the validations of the TA.
+                    & #buckets ?~ AllBuckets []
+                    & #validatedWhole .~ True
 
-            splPayloads <- readIORef $ builder ^. #spls            
-            let spls = Set.fromList [ SplN asn prefix | 
-                                      SplPayload asn prefixes <- splPayloads, 
-                                      prefix <- prefixes ]
-
-            let roas = Roas $ MonoidalMap.fromList $ 
-                            map (\(T2 roaPayload k) -> (k, roaPayload)) vrps 
-
-            let payloads = Payloads {..}                    
-            
-            pure $ TopDownResult {..}
+        Right RunOutcome {..} -> do
+            -- What the buckets the run validated were, so that the unchanged
+            -- ones aren't written
+            let stored = topDownContext ^. #storedBuckets
+            taBuckets <- case gone of 
+                Just g  -> do 
+                    storedHashes <- fmap (Map.fromList . catMaybes) $ forM produced $ \b -> do
+                        let ski = b ^. #key . #ski
+                        fmap ((ski, ) . (.contentHash)) <$> stored.lookupBucket ski
+                    pure $ SomeBuckets produced g storedHashes
+                Nothing 
+                    | stored.complete -> pure $ AllBuckets produced
+                    | otherwise       -> do
+                        -- A partial run that went through the whole TA: what it 
+                        -- didn't produce is gone
+                        hashes <- stored.allHashes
+                        pure $ SomeBuckets produced 
+                                (Map.keysSet hashes `Set.difference` Set.fromList (map (^. #key . #ski) produced))
+                                hashes
+            -- R6: the TA is what is of the TA and what is in its buckets. The
+            -- readers of a version and the main process put them together 
+            -- (§3.6), here are only what isn't in a bucket, and the payloads
+            -- of the buckets the run validated.
+            let payloads = mergedPayloads $ map (.payloads) produced
+            -- What isn't in a bucket, the main process adds the buckets (§3.6)
+            outsidePPs <- atomically $ builtPPs $ topDownContext ^. #bucket
+            pure $ TopDownResult {
+                    payloads               = payloads,
+                    roas                   = payloads ^. #roas,
+                    topDownValidations     = taValidations,
+                    discoveredRepositories = outsidePPs ^. #fetcheables,
+                    rsyncPublicationPoints = outsidePPs ^. #rsyncPublicationPoints,
+                    -- An object that's not valid yet is used once it becomes 
+                    -- valid, that's as much of a change as an object that expires
+                    earliestValidityChange = earliestNotValidAfter <> becomingValid (taValidations ^. typed),
+                    pendingCas             = Sum $ outsidePPs ^. #pendingCas,
+                    buckets                = Just taBuckets,
+                    validatedWhole         = isNothing gone,
+                    ..
+                }
 
   where
     taName = getTaName tal
@@ -276,21 +350,214 @@ validateTA appContext@AppContext{..} tal topDownContext = do
                 -- This clumsy code is to make it possible to construct topDownContext
                 -- before getting and validating the TA certificate
                 let topDownContext' = topDownContext & #verifiedResources ?~ createVerifiedResources (taCert ^. #payload)
-                validateFromTACert appContext topDownContext' repos taCert
+                validateRounds appContext topDownContext' repos taCert scope storedClaimants
+
+-- | Whether a run went through the whole TA, or validated some of its CAs 
+-- and kept the ones it skipped
+data RunKind = RanWhole | RanPartly (Set SKI)
+    deriving stock (Show, Eq)
+
+-- | What a run, with its follow-up rounds, gives for a TA
+data RunOutcome = RunOutcome {
+        -- | The buckets the run validated
+        produced  :: [CaBucket],
+        -- | The stored ones that are gone. Nothing if the whole TA was 
+        -- validated, then the ones it didn't validate are.
+        gone      :: Maybe (Set SKI),
+        -- | The certificates waiting for keys that others have
+        claimants :: Set Claimant
+    }
+    deriving stock (Show, Eq, Generic)
+
+{- | §3.3: validate a TA, and give waiting certificates their turn.
+
+A key with a bucket stays with the certificate that claimed it, another 
+certificate with that SKI is a claimant. When the bucket is gone, e.g. a 
+certificate was replaced by a new one of the same key, the CAs that the 
+claimants were found under are validated again in a follow-up round, and a 
+claimant can claim the key. The rounds are bounded.
+-}
+validateRounds :: (ValidatorIO es, Concurrent :> es) =>
+                AppContext
+                -> TopDownContext
+                -> PublicationPointAccess
+                -> Located WellStructuredCaCert
+                -> RevalidationScope
+                -> Set Claimant
+                -> Eff es RunOutcome
+validateRounds appContext topDownContext repos taCert scope storedClaimants = do
+    first <- case scope of
+        WholeTa       -> RanWhole <$ validateFromTACert appContext topDownContext repos taCert
+        SomeCas dirty -> validatePartially appContext topDownContext repos taCert dirty
+    produced <- liftIO $ readIORef $ topDownContext ^. #buckets
+    (current, gone) <- liftIO $ nextView stored first produced
+    rounds current (byKey produced) gone (first == RanWhole) maxFollowUps
+  where
+    stored = topDownContext ^. #storedBuckets
+    maxFollowUps = 3 :: Int
+
+    byKey bs = Map.fromList [ (b ^. #key . #ski, b) | b <- bs ]
+
+    -- The buckets of the TA after a round, and the ones it found gone
+    nextView before kind produced =
+        case kind of 
+            RanWhole       -> pure (storedFromMap asStored, mempty)
+            RanPartly kept -> do
+                gone <- goneBucketsM (fmap Map.keys . before.childrenOf) (Map.keysSet asStored) kept
+                pure (afterRound asStored gone before, gone)
+      where
+        asStored = Map.map storedBucket $ byKey produced
+
+    rounds current producedAll goneAll whole n = do
+        found <- liftIO $ readTVarIO $ topDownContext ^. #claimants
+        let -- The CAs validated in the run have told about theirs again
+            claimants = found <> Set.filter (\c -> c.parentSki `Map.notMember` producedAll) storedClaimants
+        -- A claimant is waiting for its key while the CA it's under is there
+        waiting <- fmap (Set.fromList . catMaybes) $ liftIO $ forM (Set.toList claimants) $ \c -> do
+            key    <- current.lookupBucket c.ski
+            parent <- current.lookupBucket c.parentSki
+            pure $ if isNothing key && isJust parent then Just c.parentSki else Nothing
+        if Set.null waiting || n <= 0
+            then do
+                stillWaiting <- liftIO $ filterM (waitingIn current) $ Set.toList claimants
+                pure RunOutcome {
+                        produced  = Map.elems producedAll,
+                        gone      = if whole then Nothing else Just goneAll,
+                        claimants = Set.fromList stillWaiting
+                    }
+            else do
+                roundContext <- newRound $ topDownContext & #storedBuckets .~ current
+                kind <- validatePartially appContext roundContext repos taCert waiting
+                produced <- liftIO $ readIORef $ roundContext ^. #buckets
+                (current', gone) <- liftIO $ nextView current kind produced
+                let producedRound = byKey produced
+                case kind of
+                    RanWhole -> rounds current' producedRound mempty True (n - 1)
+                    RanPartly _ ->
+                        rounds current'
+                            (producedRound <> producedAll `Map.withoutKeys` gone)
+                            (goneAll `Set.difference` Map.keysSet producedRound <> gone)
+                            whole (n - 1)
+
+    -- Under a CA that's there, for a key that another certificate has
+    waitingIn current c = do
+        parent <- current.lookupBucket c.parentSki
+        key    <- current.lookupBucket c.ski
+        pure $ isJust parent && maybe False (\b -> b.certKey /= c.certKey) key
+
+-- | A bucket as the next round of a run reads it
+storedBucket :: CaBucket -> StoredBucket
+storedBucket b = StoredBucket {
+        certKey     = b ^. #entry . #certKey,
+        parentSki   = b ^. #entry . #parentSki,
+        contentHash = b ^. #contentHash,
+        nextChange  = b ^. #nextChange,
+        manifest    = b ^. #manifest,
+        hasIssues   = b ^. #state . typed @Validations /= mempty,
+        details     = Just $ BucketDetails (b ^. #entry)
+    }
+
+{- | §3.4: validate the dirty CAs of a TA with what's changed under them, and
+keep the rest of its buckets as they are.
+
+Each CA is resumed from the entry in its bucket: with the scopes, resources and
+depth it was validated with, and as a CA certificate or a shortcut the way it
+was entered. A CA that doesn't claim its key anymore, e.g. its certificate 
+expired, belongs to its parent's bucket (R2), so the run starts again with its
+parent dirty too. If that's the TA certificate, the whole TA is validated. 
+So is a TA whose certificate isn't the one of its buckets.
+-}
+validatePartially :: (ValidatorIO es, Concurrent :> es) => 
+                    AppContext 
+                    -> TopDownContext
+                    -> PublicationPointAccess
+                    -> Located WellStructuredCaCert
+                    -> Set SKI
+                    -> Eff es RunKind
+validatePartially 
+    appContext@AppContext {..} 
+    topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, storedBuckets = stored }
+    initialRepos taCert dirtyKeys = do
+    taCertKey <- roTxT database $ \tx -> DB.getKeyByHash tx (getHash taCert)
+    liftIO stored.rootOf >>= \case
+        Just (rootSki, root) 
+            | Just root.certKey == taCertKey 
+            , isJust root.details -> do
+                resolved <- resolveDirtyM hasBucket issuersOf dirtyKeys
+                attempt rootSki resolved
+        _ -> 
+            whole
+  where
+    hasBucket k = isJust <$> liftIO (stored.lookupBucket k)
+    issuersOf k = roTxT database $ \tx -> DB.issuersOfSki tx k
+    parentOf    = liftIO . parentOfStored stored
+
+    taContext = topDownContext & #allTas . #publicationPoints 
+                    .~ taPublicationPoints config initialRepos publicationPoints
+
+    whole = RanWhole <$ validateFromTACert appContext topDownContext initialRepos taCert
+
+    attempt rootSki dirty = do
+        kept    <- liftIO $ newTVarIO mempty
+        visited <- liftIO $ newTVarIO mempty
+        dirtyPaths <- withAncestorsM parentOf dirty
+        roots      <- withoutDirtyAncestorsM parentOf dirty
+        let run = taContext & #partial ?~ PartialRun dirtyPaths kept visited
+        results <- fromTryM
+                (\e -> InternalE $ InternalError [i|Top-down validation failed with an exception: #{fmtEx e}|])
+                (forInPool workPool 1 (const True) (Set.toList roots) $ \ski -> (ski, ) <$> resume run ski)
+
+        validated <- Set.fromList . map (^. #key . #ski) <$> liftIO (readIORef $ topDownContext ^. #buckets)
+        let unclaimed = roots `Set.difference` validated
+        case () of
+            _ | Set.null unclaimed -> do
+                    -- The TA certificate's CA failing fails the TA, as in a full run
+                    for_ [ r | (ski, Just r) <- results, ski == rootSki ] fromValue
+                    RanPartly <$> liftIO (readTVarIO kept)
+              | rootSki `Set.member` unclaimed -> do
+                    restartRun run
+                    whole
+              | otherwise -> do
+                    restartRun run
+                    parents <- catMaybes <$> mapM parentOf (Set.toList unclaimed)
+                    attempt rootSki $ dirty <> Set.fromList parents
+
+    -- What the CA was validated with, the bucket of its parent only tells
+    -- which key the parent has
+    resume run ski = 
+        liftIO (stored.lookupBucket ski) >>= \case
+            Just StoredBucket { details = Just details } -> do
+                let entry = details.entry
+                parentBucket <- liftIO newBucketBuilder
+                for_ entry.parentSki $ \parentSki -> 
+                    claimBucket (run & #bucket .~ parentBucket) parentSki entry.certKey
+                caToResume entry >>= \case
+                    Nothing -> pure Nothing
+                    Just ca -> do
+                        -- The parent counts the certificate of a CA under it
+                        when (isJust entry.parentSki) $
+                            markAsUsed (run & #bucket .~ parentBucket) entry.certKey
+                        let caContext = run 
+                                & #bucket .~ parentBucket
+                                & #verifiedResources .~ entry.verifiedResources
+                                & #currentPathDepth .~ entry.pathDepth
+                                & #overclaimingHappened .~ entry.overclaiming
+                        Just . fst <$> runValidator entry.scopes (validateCa appContext caContext ca)
+            _ -> 
+                pure Nothing
+
+    caToResume entry
+        | isNothing entry.parentSki = 
+            pure $ Just $ CaFull taCert
+        | entry.viaShortcut = 
+            fmap CaShort <$> roTxT database (\tx -> DB.getCaShortcutByKey tx entry.certKey)
+        | otherwise = 
+            roTxT database (\tx -> DB.getLocatedByKey tx entry.certKey) >>= \case
+                Just (Located locations (WellStructuredRO (CerRO c))) -> pure $ Just $ CaFull $ Located locations c
+                _                                                     -> pure Nothing
 
 taScopes :: TaName -> Scopes
 taScopes = newScopes' TAFocus . unTaName
-
--- | The earliest moment when an object that isn't valid yet becomes valid.
-becomingValid :: Validations -> EarliestValidityChange
-becomingValid (Validations issues) =
-    foldMapOf (folded . folded . issueValidationErrors) validFrom issues
-  where
-    validFrom = \case
-        ObjectValidityIsInTheFuture notBefore _  -> EarliestValidityChange notBefore
-        ThisUpdateTimeIsInTheFuture thisUpdate _ -> EarliestValidityChange thisUpdate
-        _                                        -> mempty
-        
 
 -- | Do the validation starting from the TA certificate.
 -- | 
@@ -308,35 +575,47 @@ validateFromTACert
   = do
     fromTryM
         (\e -> InternalE $ InternalError [i|Top-down validation failed with an exception: #{fmtEx e}|])
-        (validateCa appContext 
-            (topDownContext & #allTas . #publicationPoints .~ publicationPoints') 
+        (void $ validateCa appContext 
+            (topDownContext & #allTas . #publicationPoints 
+                .~ taPublicationPoints config initialRepos publicationPoints) 
             (CaFull taCert))
-  where
-    publicationPoints' = 
-        case filterPPAccess config initialRepos of 
-            Just filteredRepos -> foldr mergePP publicationPoints $ unPublicationPointAccess filteredRepos
-            Nothing            -> publicationPoints
+
+-- | The publication points with the ones of the TA certificate from its TAL
+taPublicationPoints :: Config -> PublicationPointAccess -> PublicationPoints -> PublicationPoints
+taPublicationPoints config initialRepos publicationPoints = 
+    case filterPPAccess config initialRepos of 
+        Just filteredRepos -> foldr mergePP publicationPoints $ unPublicationPointAccess filteredRepos
+        Nothing            -> publicationPoints
 
 
+-- | Validate a CA, in a bucket of its own (R1). Gives back what the CA reported
+-- at the scope it was entered with (R3).
 validateCa :: (ValidatorIO es, Concurrent :> es) => AppContext ->
             TopDownContext ->
             Ca ->
-            Eff es ()
+            Eff es (Set VIssue)
 validateCa 
     appContext@AppContext {..}
     topDownContext@TopDownContext {..}
-    ca 
-    -- The depth is of one path, e.g. of a CA that keeps issuing CAs under 
-    -- itself, so only this path is cut and the rest of the TA is validated
-    | currentPathDepth > validationConfig ^. #maxCertificatePathDepth =
-        logCheck 
-            (CertificatePathTooDeep $ validationConfig ^. #maxCertificatePathDepth)
-            (\loc -> [i|Interrupting validation on #{fmtLocations loc}, maximum tree depth is reached.|])
-    | otherwise =
-        checkAndReport visitedObjectCountLimit
-            $ checkAndReport repositoryCountLimit
-            $ validateCaNoLimitChecks appContext topDownContext ca        
+    ca = 
+    withCaBucket topDownContext viaShortcut $ \caContext -> limitChecked caContext
   where
+    viaShortcut = case ca of 
+        CaShort _ -> True
+        CaFull _  -> False
+
+    limitChecked caContext
+        -- The depth is of one path, e.g. of a CA that keeps issuing CAs under 
+        -- itself, so only this path is cut and the rest of the TA is validated
+        | currentPathDepth > validationConfig ^. #maxCertificatePathDepth =
+            logCheck 
+                (CertificatePathTooDeep $ validationConfig ^. #maxCertificatePathDepth)
+                (\loc -> [i|Interrupting validation on #{fmtLocations loc}, maximum tree depth is reached.|])
+        | otherwise =
+            checkAndReport visitedObjectCountLimit
+                $ checkAndReport repositoryCountLimit
+                $ validateCaNoLimitChecks appContext caContext ca        
+
     -- Check and report for the maximal number of objects in the tree
     visitedObjectCountLimit = (
         (> validationConfig ^. #maxTotalTreeSize) <$> readTVar treeSize,
@@ -399,8 +678,11 @@ validateCaNoLimitChecks
                 (map fst $ getFetchables publicationPoints fetcheablePPs)
                 [ u | RsyncPP (RsyncPublicationPoint u) <- toList $ unPublicationPointAccess fetcheablePPs ]
 
+            -- The TA's count is for this run, the bucket's is what's stored
             when (pendingFetch caFetcheables ppAccess) $
-                liftIO $ atomically $ modifyTVar' pendingCas (+ 1)
+                liftIO $ atomically $ do
+                    modifyTVar' pendingCas (+ 1)
+                    modifyTVar' (bucket ^. #pendingCas) (+ 1)
 
             -- Do not validate if nothing was fetched for this CA
             -- otherwise we'll have a lot of useless errors about 
@@ -439,10 +721,16 @@ validateCaNoLimitChecks
                 case fetcheableUrls of 
                     -- Every PP of this CA uses a protocol that is disabled, nothing to fetch
                     []                                  -> pure ()
-                    primary : (listToMaybe -> fallback) -> 
-                        liftIO $ atomically $ do 
-                            modifyTVar' fetcheables (<> newFetcheables primary fallback)
-                            modifyTVar' rsyncPublicationPoints (<> Set.fromList rsyncPPs)
+                    primary : (listToMaybe -> fallback) ->
+                        liftIO $ atomically $ do
+                            -- The TA's, for the limit on the number of repositories,
+                            -- and the bucket's, which is what's stored
+                            let caFetcheables_ = newFetcheables primary fallback
+                                caRsyncPPs     = Set.fromList rsyncPPs
+                            modifyTVar' fetcheables (<> caFetcheables_)
+                            modifyTVar' rsyncPublicationPoints (<> caRsyncPPs)
+                            modifyTVar' (bucket ^. #fetcheables) (<> caFetcheables_)
+                            modifyTVar' (bucket ^. #rsyncPublicationPoints) (<> caRsyncPPs)
             weirdCaUrls -> do 
                 logError logger [i|Found CA certificate with uncommon publication points: #{weirdCaUrls}.|]
                 appError $ ValidationE $ WeirdCaPublicationPoints weirdCaUrls                        
@@ -461,14 +749,14 @@ validateCaNoFetch
         CaFull c ->
             vFocusOnLocated c $ do
                 increment $ topDownCounters.originalCa
-                markAsUsedByHash appContext topDownContext (getHash c)                         
+                certKey <- markAsUsedByHash appContext topDownContext (getHash c)                         
                 -- Do not validate locations of the TA certificates, these locations come from TAL
                 -- so there is no point to warn about multiple locations.
                 unless (currentPathDepth == 0) $ validateObjectLocations c
                 ValidityPeriod {..} <- validateObjectValidityPeriod (c ^. #payload) now
                 rememberNotValidAfter topDownContext notAfter
                 oneMoreCert
-                validateChildrenOf $ toAKI $ getSKI c
+                validateChildrenOf (getSKI c) certKey
         CaShort c -> 
             vFocusOn ObjectFocus (c ^. #key) $ do            
                 increment $ topDownCounters.shortcutCa 
@@ -477,19 +765,33 @@ validateCaNoFetch
                 ValidityPeriod {..} <- validateObjectValidityPeriod c now
                 rememberNotValidAfter topDownContext notAfter
                 oneMoreCert
-                validateChildrenOf $ toAKI (c ^. #ski)
+                validateChildrenOf (c ^. #ski) (Just $ c ^. #key)
   where
     -- Allow validating manifest only once per KI
-    validateChildrenOf aki = 
+    validateChildrenOf ski certKey = do
+        let aki = toAKI ski
+        -- Decision 1 (§3.3): a key with a bucket stays with the certificate
+        -- that claimed it, in every run, so that full and partial runs agree
+        owner <- liftIO $ storedBuckets.lookupBucket ski
+        let ownedByAnother = maybe False (\stored -> Just stored.certKey /= certKey) owner
         join $ liftIO $ atomically $ do
             visited <- readTVar visitedAkis
-            if aki `Set.member` visited
-                then pure $ do
-                    increment topDownCounters.repeatedAki
-                    vWarn $ MftAlreadyValidated aki
+            if aki `Set.member` visited || ownedByAnother
+                then do
+                    -- §3.3: it gets a turn when the key is free
+                    for_ ((,) <$> certKey <*> parentSki) $ \(key, parent) ->
+                        modifyTVar' claimants $ Set.insert $ Claimant ski key parent
+                    pure $ do
+                        increment topDownCounters.repeatedAki
+                        vWarn $ MftAlreadyValidated aki
                 else do
                     writeTVar visitedAkis $! Set.insert aki visited
-                    pure $ validateManifests appContext topDownContext ca aki
+                    pure $ do 
+                        -- R2: the CA that claims the key gets the bucket. A CA certificate
+                        -- is always in the cache, without its key the CA stays in the 
+                        -- bucket of its parent.
+                        for_ certKey $ claimBucket topDownContext ski
+                        validateManifests appContext topDownContext ca aki
 
 
 -- Validate the manifest of the CA with its children, the way `planManifests` says.
@@ -514,7 +816,7 @@ validateManifests
         for_ premature $ \m ->
             getSignedMft appContext topDownContext fullCa m >>= \case
                 Just (SignedMft mft) -> reportMftFallback appContext
-                    (ValidationE $ ThisUpdateTimeIsInTheFuture m.thisTime (unNow now)) mft
+                    (ValidationE $ ThisUpdateTimeIsInTheFuture m.thisTime) mft
                 _ -> pure ()
 
     -- The errors of the manifests that were tried and fallen back from
@@ -636,6 +938,8 @@ validateManifests
     onlyCollectPayloads meta@DB.MftShortcutMeta{..} = do
         let crlKey = crlShortcut.key
         markAsUsed topDownContext crlKey
+        rememberManifest topDownContext $ 
+            BucketManifest key crlKey contentDigest crlShortcut.revokedDigest
         lightChildren <- roTxT database $ \tx -> DB.getMftShorcutChildrenLight tx aki
         -- A CA certificate validated in full is a new one (or a troubled one) and its
         -- resources may be different from the ones the shortcuts of its children were
@@ -810,6 +1114,9 @@ manifestFullValidation
         -- revocation as well, this is clearly an error
         validMft <- validateMft (config ^. #validationConfig . typed)
                                 now mft (fullCa ^. #payload) validCrl verifiedResources
+        rememberManifest topDownContext $ 
+            BucketManifest mftKey crlKey (manifestContentDigest $ mft ^. #content) 
+                (revokedSerialsDigest $ validCrlObject ^. #signCrl . #revokedSerials)
 
         let ValidityPeriod { notAfter = mftNotAfter } = manifestValidityPeriod mft
         rememberNotValidAfter topDownContext mftNotAfter
@@ -1296,19 +1603,29 @@ validateChildObject
     where
         validationRFC = config.validationConfig.validationRFC
 
+        entryFor = entryWith (mempty :: Set VIssue)
+
         -- What is stored for a child validated in full: its shortcut when it's
         -- valid and there are no issues in its scope, a troubled entry otherwise.
         -- A troubled child is validated in full again next time, so its issues
         -- are reported every time, and not only this once. A CA certificate 
         -- stays what it is either way, e.g. a valid one with a warning somewhere
         -- in its sub-tree is still a valid one.
-        entryFor caCert valid = do
+        --
+        -- R3: what a child CA reported in this scope is in its bucket, not in
+        -- this state, so it's given here.
+        entryWith childCaIssues caCert valid = do
             issues <- thisScopeIssues
             pure $! case valid of
-                Just shortcut | Set.null issues -> MftEntry fileName shortcut caCert
-                _                               -> makeChildWithIssues childKey fileName caCert
+                Just shortcut | Set.null issues && Set.null childCaIssues 
+                    -> MftEntry fileName shortcut caCert
+                _   -> makeChildWithIssues childKey fileName caCert
 
         validCaChild childCert = do
+            -- The certificate is an object of the parent's manifest, so it's
+            -- counted in the parent's bucket, as it is for a child from its 
+            -- shortcut (`collectPayloads`)
+            markAsUsed topDownContext childKey
             scopes <- askScopes
             {-
                 Note that recursive validation of the child CA happens in the separate
@@ -1345,13 +1662,14 @@ validateChildObject
                         validateCa appContext childTopDownContext (CaFull (Located locations childCert))
 
                     embedState $ certState <> subTreeState
-                    entryFor (Just ValidCaChild) =<< case r of
-                        Left _  -> pure Nothing
-                        Right _ ->
-                            case getPublicationPointsFromWellStructuredCert childCert of
-                                -- It's not going to happen?
-                                Left e     -> vError e
-                                Right ppas -> pure $ Just $ makeCaShortcut childKey (Validated childCert) ppas
+                    case r of
+                        Left _  -> entryFor (Just ValidCaChild) Nothing
+                        Right childCaIssues ->
+                            entryWith childCaIssues (Just ValidCaChild) =<<
+                                case getPublicationPointsFromWellStructuredCert childCert of
+                                    -- It's not going to happen?
+                                    Left e     -> vError e
+                                    Right ppas -> pure $ Just $ makeCaShortcut childKey (Validated childCert) ppas
 
         -- Validate an object other than a CA certificate, which gives
         -- its shortcut, and take it the same way the shortcut is taken
@@ -1409,7 +1727,7 @@ collectPayloads
             or [ True | (_, childData) <- filteredChildren,
                         TroubledChild {} <- [childOf childData] ]
 
-    vFocusOn ObjectFocus meta.key $ do
+    troubledValidation <- vFocusOn ObjectFocus meta.key $ do
         validateLocationForShortcut appContext topDownContext meta.key
         ValidityPeriod { notAfter } <- validateObjectValidityPeriod meta now
         rememberNotValidAfter topDownContext notAfter
@@ -1420,18 +1738,21 @@ collectPayloads
         -- For children that are problematic we'll have to fall back
         -- to full validation, for that we beed the parent CA and a valid CRL.
         -- Construct the validation function for such problematic children
-        troubledValidation <-
-                if anyTroubled
-                    then do
-                        caFull   <- either pure id findFullCa
-                        validCrl <- findValidCrl
-                        pure $ \childKey fileName ->
-                                validateTroubledChild caFull fileName validCrl childKey
-                    else pure $ \_ _ ->
-                            -- Should never happen, there are no troubled children
-                            integrityError appContext [i|Impossible happened!|]
+        if anyTroubled
+            then do
+                caFull   <- either pure id findFullCa
+                validCrl <- findValidCrl
+                pure $ \childKey fileName ->
+                        validateTroubledChild caFull fileName validCrl childKey
+            else pure $ \_ _ ->
+                    -- Should never happen, there are no troubled children
+                    integrityError appContext [i|Impossible happened!|]
 
-        collectResults filteredChildren (getChildPayloads troubledValidation)
+    -- The children are in the scope of the CA, not in the one of the manifest:
+    -- the key of the manifest changes with every new manifest of the CA, and 
+    -- with it would where everything under the CA is reported, and so the 
+    -- bucket of every CA under it (PER-CA-REVALIDATION.md, §3.5)
+    collectResults filteredChildren (getChildPayloads troubledValidation)
 
   where
     validationRFC = config.validationConfig.validationRFC
@@ -1519,7 +1840,13 @@ collectPayloads
                         & #verifiedResources ?~ childVerifiedResources
                         & #overclaimingHappened .~ isJust overlclaiming
 
-                validateCa appContext childTopDownContext (CaShort caShortcut)
+                -- §3.4, step 4: a partial run keeps a child that nothing has changed for
+                scopes <- askScopes
+                kept   <- keepUnchangedChild childTopDownContext caShortcut scopes
+
+                -- Entered with a scope of its own, the CA reports nothing in this one (R3)
+                unless kept $ 
+                    void $ validateCa appContext childTopDownContext (CaShort caShortcut)
 
             RoaChild r _    -> recheckLeaf r (validateRoaPrefixes verifiedResources r.roaPayload)
             SplChild s _    -> recheckLeaf s (validateSplAsn verifiedResources s.splPayload)

@@ -54,6 +54,7 @@ import           RPKI.Util (convert, fmtEx)
 import           RPKI.Store.Base.Serialisation
 import qualified RPKI.Store.Database    as DB
 import qualified RPKI.Store.SQLite      as SQLite
+import           RPKI.Validation.TopDown.Bucket (ValidationRequest)
 import           RPKI.Meta.UniqueId
 
 
@@ -99,11 +100,12 @@ data WorkerParams = RrdpFetchParams {
                 fqdn         :: FQDN,
                 worldVersion :: WorldVersion
             } |
-            ValidationParams {                 
+            ValidationParams {
                 worldVersion   :: WorldVersion,
-                allTaNames     :: [TaName],
-                talsToValidate :: [TAL]
-            } | 
+                talsToValidate :: [TAL],
+                -- | How to validate them, the ones that aren't here are validated whole
+                requests       :: Map.Map TaName ValidationRequest
+            } |
             CacheCleanupParams { 
                 worldVersion :: WorldVersion
             }
@@ -321,7 +323,12 @@ data TaValidationResult = TaValidationResult {
         rsyncPublicationPoints :: Set.Set RsyncURL,
         earliestValidityChange :: EarliestValidityChange,
         -- | CAs that nothing had been fetched for
-        pendingCas             :: Int
+        pendingCas             :: Int,
+        -- | The run went through the whole TA
+        validatedWhole         :: Bool,
+        -- | How many buckets such a run changed that no change asked for, 
+        -- if it could tell (the safety net, Phase 4)
+        unaskedBuckets         :: Maybe Int
     }
     deriving stock (Eq, Ord, Show, Generic)
     deriving anyclass (TheBinary)
