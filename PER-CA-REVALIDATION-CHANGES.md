@@ -912,3 +912,172 @@ medians of 7 requests (`apitime-*.txt` in `~/tmp/rpki/per-ca-validation/api`).
 
 - **Left:** reading the VRPs of an older version reads ~49k bucket rows instead of 5
   per-TA ones (~1 s).
+
+
+## Phase 4 — Per-CA triggers in the workflow
+
+Commits `e64f9d71..ffd9bebe`. The workflow asks for partial runs: a fetch, or an object
+that expires or becomes valid, asks for the CAs of the TA that changed; the worker finds
+them in the change log and the due buckets (decision 6, already in Phase 3). Partial
+validation is on by default, `--no-partial-validation` turns it off.
+
+### 1. Size
+
+`git diff --numstat 70a4717f..f690e2fc`, about 520 lines added and 170 removed:
+
+| File | Added | Removed | Group |
+|---|---|---|---|
+| `src/RPKI/Workflow.hs` | 134 | 51 | production |
+| `src/RPKI/Store/Database.hs` | 77 | 30 | production |
+| `src/RPKI/Workflow/Shared.hs` | 72 | 44 | production |
+| `src/RPKI/Validation/TopDown/Partial.hs` | 49 | 5 | production |
+| `src/RPKI/Validation/TopDown/Bucket.hs` | 26 | 2 | production |
+| `Prometheus.hs`, `Worker.hs`, `TopDown.hs`, `Config.hs`, `Fetcher.hs`, `BucketIndex.hs`, `Main.hs` | 54 | 9 | production |
+| `SharedSpec.hs`, `TopDownSpec.hs`, `DatabaseSpec.hs` | 106 | 30 | tests |
+| `perf/ValidateTAsBench.hs` | 1 | 1 | bench |
+
+New things:
+- **`ValidationRequest`** moves to `Bucket` and gets a `Semigroup`: two requests for a TA
+  are one that asks for both, the whole TA when one is whole or they can't be combined.
+- **`WorkflowShared.tasToValidate`** is a `Map TaName ValidationRequest`;
+  `ValidationParams` carries the requests to the worker.
+- **`Due`** is a record: the periodic moment, moved only by a run of the whole TA, and
+  the moment of the next validity change.
+- **`TaValidationResult`** gets `validatedWhole` and `unaskedBuckets`; `TopDownResult`
+  gets `validatedWhole`.
+- **The safety net:** `Partial.unaskedChanges`, `RunBase.asked`, `Database.BucketContent`,
+  `bucketContent` and `getBucketContents`, and the gauge
+  `rpki_prover_full_validation_unasked_changes{trustanchor}`.
+- **`BucketSummary.objectCount`** and `TaTotals.objectCount`, for the limits of a TA.
+- **`StoredBucket.hasIssues`.**
+- **`ValidationConfig.partialValidation`** and `--no-partial-validation`.
+
+### 2. Reading order
+
+1. [Shared.hs](src/RPKI/Workflow/Shared.hs): `Due`, `dueAfterValidation`,
+   `revalidateWhenDue`, `requestRevalidation`.
+2. [Workflow.hs](src/RPKI/Workflow.hs) `runAll`: `partialAllowed`,
+   `triggeredValidationLoop` and `waitForTasToValidate`; after a run that succeeded, the
+   limits of a TA, the gauge and the moments of the TAs.
+3. [Workflow.hs](src/RPKI/Workflow.hs) `readRunBase` (`asked`) and `runValidation`, the
+   safety net.
+4. [Partial.hs](src/RPKI/Validation/TopDown/Partial.hs) `unaskedChanges`, and
+   `changedKeys` with `hasIssues`.
+5. [Database.hs](src/RPKI/Store/Database.hs) `BucketContent`, `getBucketContents`, and
+   the queries of `getBucketChangesSince`.
+
+### 3. Existing functions that behave differently
+
+| Function | Before | After | Rule |
+|---|---|---|---|
+| `requestRevalidation` | Added TAs to a set | Merges requests per TA | Phase 4 |
+| `revalidateFor` (fetcher) | Asked for the TAs of the repository | Asks for their changed CAs | decision 6 |
+| `revalidateWhenDue` | Asked for a TA when either moment came | The changed CAs at a validity change, the whole TA at the periodic moment | Phase 4 |
+| `dueAfterValidation` | Every validation replaced the moment | Only a whole run moves the periodic one | Phase 4 |
+| `fetchTaCertificates` | Asked for the TAs | Asks for them whole | §3.4 |
+| The validation loop | Every run whole | As asked; the first run, the retry after a failure, the one-off mode, `--no-incremental-validation` and `--no-partial-validation` whole | §3.4, C1 |
+| `adjustFetchers` after a run | All the TAs | Not a TA that went over its limits in a partial run | §3.4 |
+| `readRunBase` | Read the change log for the TAs asked for their changes | For every TA with buckets, for the safety net | Phase 4 |
+| `changedKeys` | A manifest or CRL with the bucket's digest never made a CA dirty | It does when the bucket has issues | found live, see 7 |
+| `getBucketChangesSince` | Went by the TA's name | Named indexes on `valid_from` and `valid_to` | §3.6 |
+
+### 4. Invariants
+
+| Invariant | Enforced in | Pinned by |
+|---|---|---|
+| A TA is validated whole at least every `revalidationInterval` | `Due.periodic`, moved only when `validatedWhole` | SharedSpec "Is due whole an interval after the last validation of all of it", "Revalidates whole again an interval later" |
+| A validity change asks for the changed CAs, the periodic moment for the whole TA | `revalidateWhenDue` | SharedSpec, the first and fourth cases |
+| Partial runs give the buckets a full run gives | Phases 3 and 4 | `partial-diff.sh`, 7 scenarios; the live check below |
+| What a whole run changes in payloads, issues or publication points that nothing asked for is counted | `unaskedChanges`, `BucketContent` | TopDownSpec "Tells the changes of a full run that nothing asked for"; DatabaseSpec "Should read back what a bucket has as it was written" |
+| A re-issued manifest or CRL makes a CA with issues dirty | `changedKeys` | TopDownSpec "Makes dirty what changes in the log" |
+| The object count of a TA in the index is its buckets' | `countSummary` | DatabaseSpec "Should bring the bucket index up to date over versions it skipped" |
+
+### 5. Differences from master
+
+- **Behaviour:** the same payloads, compared every hour (B4). A TA is validated in part
+  between whole runs, which come at least every 15 minutes.
+- **Logs:** `Validating TAs [...], world version V, whole: [...], the CAs that changed:
+  [...]`; a whole run logs the buckets nothing asked for (warning) and the ones rebuilt
+  with the same content (debug).
+- **Prometheus:** `rpki_prover_full_validation_unasked_changes{trustanchor}`.
+- **Option:** `--no-partial-validation`. Without it partial runs are on, which the live
+  comparison needs. The plan left open whether every run should stay whole by default
+  until the 24 h comparison has passed; that's for the maintainer.
+- **Not as planned:** the main process doesn't keep a priority set of
+  `(next_change, TA, SKI)`. It keeps the earliest next change per TA, from the index, and
+  the worker reads the due buckets (`getDueBuckets`) with the change log, which decision
+  6 made the simpler way.
+
+### 6. Numbers
+
+**B4, the first hour** (2026-12-03 05:38–06:40). The branch at `f690e2fc` in
+`~/tmp/rpki/per-ca-validation/live4`, against a master instance started the day before,
+both with `--cpu-count 8 --allow-overclaiming +RTS -M3g`; CPU of the main process and of
+its workers from `/proc`, worker CPU by kind from the logs. It runs on for 24 h.
+
+| | branch | master |
+|---|---|---|
+| CPU, main process | 31.6 s/h | 34.9 s/h |
+| CPU, workers | 200.2 s/h | 341.1 s/h |
+| CPU, total | 231.8 s/h | 376.0 s/h |
+| of which validation workers | 76.3 s/h | 207.0 s/h |
+| validation runs | 48 in 62 min: 4 whole, 44 partial | 45/h, of the TAs fetched |
+| CPU of a validation run | partial: median 212 ms, p90 1.2 s; whole (all 5 TAs): 15.5 s | median 4.2 s |
+| RSS of the main process, median | 307 MB | 369 MB |
+
+- **Where the validation CPU goes now:** the four whole runs an hour are 62 of the
+  76 s/h. All TAs come due together, since they were all validated at start-up. A longer
+  interval for them is Phase 5.2, after cleanup by liveness (5.1).
+- **A partial run** validates a median of 2 CAs of a TA (p90 43).
+- **The main process per version:** index catch-up median 0 ms (p90 3 ms, was ~110 ms
+  before `baa7259c`); publishing 109 ms; rendering the main page 250 ms.
+- **Outputs,** compared every hour: equal at the start; at 06:38 one VRP was only on the
+  branch, from a ROA the branch had fetched from CNNIC at 06:38:07 and master hadn't
+  fetched yet.
+- **The safety net:** no bucket changed in content without a change asking for it; the
+  whole runs rebuilt 4,737 buckets with the same content (re-issued manifests, ~1,200
+  per run).
+
+**Partial and full runs give the same buckets.**
+- `partial-diff.sh`, all seven scenarios, on the Phase 4 build: no differences.
+- On the live instance, a copy of its cache validated whole once by the bench
+  (`b4/live-check.sh`), compared with the buckets the partial runs left: no difference in
+  payloads, issues or publication points, at three points: after 45 minutes of partial
+  runs; after killing a validation worker 100 ms into a partial run (the retry, whole,
+  reported nothing unasked) and the main process during a run (its worker didn't
+  commit; the restart validated whole); and after the first hour of B4. Each time a
+  few hundred buckets differed only in their manifest and CRL keys, object count or next
+  change.
+
+### 7. Where bugs would hide
+
+- **Missing triggers.** Anything that changes what a bucket gives without an object
+  change in the log or a validity change. The safety net counts it at every whole run.
+  The first live runs found one, fixed in `9b4c09f2`: a CA that had fallen back from a
+  manifest with a smaller number kept the error while the next manifest, with the same
+  objects, didn't make it dirty.
+- **Buckets built from an older manifest.** By design (decision 6) a re-issued
+  manifest or CRL with the same digest doesn't make a CA dirty. Its bucket keeps the old
+  manifest and CRL keys, object count and next change until the old manifest expires
+  and the bucket is due. A whole run rebuilds such buckets (hundreds per run, logged
+  apart). Phase 5.1, cleanup by liveness, has to keep the new manifest of such a CA too.
+- **Entries.** A CA under a parent with a new manifest is entered from its certificate,
+  and from its shortcut by the run after. Its bucket's entry differs until its parent
+  is validated again; the safety net leaves the entry out.
+- **The limits of a TA** after a partial run count the objects of the buckets, not the
+  TA certificate outside them, and the repositories of the TA.
+- **Failed runs.** The retry is whole, so a failed partial run doesn't depend on the
+  change log being retried right; `log-killed` covers that path offline.
+
+### 8. Leftovers
+
+- **Per-version cost of the main process.** Index catch-up is 2–4 ms; publishing is
+  ~100 ms, most of it the total unique VRP count, which sorts all the VRPs; rendering
+  the main page is ~250 ms. With versions every minute or so that's ~20 s/h. Keeping
+  each TA's sorted unique VRPs in the index (~12 MB) would make the total a merge.
+- **The default of `--no-partial-validation`**, for the maintainer.
+- **B4 over 24 h,** running; the sampler and `b4-summary.sh` are in
+  `~/tmp/rpki/per-ca-validation/b4`.
+- **Whole runs of all the TAs at once** cost 15.5 s CPU every 15 minutes, most of the
+  validation CPU now.
+- **Phase 5.**

@@ -580,6 +580,21 @@ Verification:
   - `fullPassChangedBuckets` stays near zero;
   - benchmark B4 (§7): CPU per hour compared with B0.
 
+**Done 2026-12-03** (commits `e64f9d71..f690e2fc`, report in
+`PER-CA-REVALIDATION-CHANGES.md`). As planned, except:
+- `fullPassChangedBuckets` is `rpki_prover_full_validation_unasked_changes`. It counts
+  the buckets whose payloads, issues or publication points a whole run changed that no
+  change in the log or validity change asked for. A whole run also rebuilds hundreds of
+  buckets from re-issued manifests with the same objects (decision 6 doesn't make their
+  CAs dirty), or with CAs entered from their shortcut a run after the parent's new
+  manifest; those are logged apart, they converge when the bucket is due.
+- It found a missing trigger on the first day: a re-issued manifest or CRL with the
+  digest of the bucket's now makes the CA dirty when its bucket has issues, which may be
+  about the one replaced (a CA had fallen back from a manifest with a smaller number).
+- The validity changes come from the index per TA and from `getDueBuckets` in the
+  worker, not from a priority set in the main process.
+- `--no-partial-validation` is not the default yet; the maintainer decides.
+
 ### Phase 5 — Cleanup, longer intervals, follow-ups
 
 These are ordered by value. Each one is optional.
@@ -1068,16 +1083,24 @@ After Phase 4, and again after any Phase 5 work:
 
 This section is for whoever picks the work up in a new session or on another machine.
 
-**State on 2026-12-02.**
-- Phases 0 to 3 are done and committed on branch `per-ca-validation`, in small
+**State on 2026-12-03.**
+- Phases 0 to 4 are done and committed on branch `per-ca-validation`, in small
   commits; the maintainer asked for that. The reports are in
   `PER-CA-REVALIDATION-CHANGES.md`.
+- Phase 4's 24 h comparison with master (B4) runs from a live instance in
+  `~/tmp/rpki/per-ca-validation/live4` (HTTP 41771) against a master instance in
+  `~/tmp/rpki/per-ca-validation/api-master` (HTTP 41791), with the sampler and
+  `b4-summary.sh` in `~/tmp/rpki/per-ca-validation/b4`.
+- The HTTP API and the main process's heap were brought back to master's (see the
+  report section on the HTTP API); a containers 0.7 bug kept half the index slices
+  unevaluated.
 - Decisions taken by the maintainer:
   - 1: the existing owner wins, with claimants and follow-up rounds;
   - 2: keep the buckets on a timeout, delete them on a failure;
   - 3: the CRL digest in the bucket;
   - 4: ignore the other branches, Phase 1 goes on master;
-  - 5: aggregate in the worker, from the blobs;
+  - 5: aggregate in the worker, from the blobs; revisited 2026-12-02: nothing
+    aggregates in the worker, the readers and the main process put TAs together;
   - 6: the change log;
   - 7: stable issue paths.
 - F is to be reduced after Phase 1, not before. The cost of the content hash (Phase 1,
@@ -1087,8 +1110,7 @@ This section is for whoever picks the work up in a new session or on another mac
   it before Phase 4, and it's down to ~0.2 s: no marking of used objects in partial
   runs, no aggregation in the worker (decision 5 revisited), and buckets read when a
   run needs them. What's left of the worker's cost is starting it (F).
-- A Phase 2 instance runs in `~/tmp/rpki/per-ca-validation/live` (HTTP 41771), next to
-  the master instance; it's at database version 71, the branch at 74.
+- The database version of the branch is 76.
 - Line numbers in this file are as of `a8ffe373`.
 
 **Related branches.** They were all local on the Mac when this was written, so they
