@@ -126,17 +126,23 @@ resolveDirty stored issuers = runIdentity .
 -- | Decision 6: the keys that the changes in the log make dirty. A new
 -- manifest or CRL with the digest of the one in the bucket changes nothing
 -- for the CA, its manifest still lists the same objects and its CRL revokes
--- the same ones. When those expire is when the bucket is due.
+-- the same ones. When those expire is when the bucket is due. 
+--
+-- Unless the CA reported issues: they may be about the manifest or the CRL 
+-- the new one replaces, e.g. a manifest with a smaller number that the CA 
+-- fell back from.
 changedKeys :: Map SKI StoredBucket -> [ObjectChange] -> Set SKI
 changedKeys stored changes =
     Set.fromList [ ski | ObjectChange (AKI ki) digest <- changes, 
                          let ski = SKI ki, 
-                         changes_ digest $ (.manifest) =<< Map.lookup ski stored ]
+                         changes_ digest $ Map.lookup ski stored ]
   where
-    changes_ digest manifest = case (digest, manifest) of
-        (ManifestDigest d, Just m) -> d /= m.mftDigest
-        (CrlDigest d, Just m)      -> d /= m.crlDigest
+    changes_ digest bucket = case (digest, (.manifest) =<< bucket) of
+        (ManifestDigest d, Just m) -> d /= m.mftDigest || issues
+        (CrlDigest d, Just m)      -> d /= m.crlDigest || issues
         _                          -> True
+      where
+        issues = maybe False (.hasIssues) bucket
 
 -- | Step 2: the keys to resume. A key with a dirty ancestor is reached from
 -- that ancestor.

@@ -453,6 +453,7 @@ storedBucket b = StoredBucket {
         contentHash = b ^. #contentHash,
         nextChange  = b ^. #nextChange,
         manifest    = b ^. #manifest,
+        hasIssues   = b ^. #state . typed @Validations /= mempty,
         details     = Just $ BucketDetails (b ^. #entry)
     }
 

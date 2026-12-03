@@ -1230,13 +1230,13 @@ getCurrentBuckets (Tx conn) taNames partially = liftIO $
                 rows <- query conn
                     [sql|
                         SELECT ski, cert_key, parent_ski, content_hash, next_change, 
-                               mft_key, crl_key, mft_digest, crl_digest
+                               mft_key, crl_key, mft_digest, crl_digest, state IS NOT NULL
                         FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
                     |] (Only ta)
                 pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
-                                (manifestOf mftKey crlKey mftDigest crlDigest) Nothing)
+                                (manifestOf mftKey crlKey mftDigest crlDigest) hasIssues Nothing)
                      | ((ski, certKey, parentSki, hash, nextChange) 
-                            :. (mftKey, crlKey, mftDigest, crlDigest)) <- rows ]
+                            :. (mftKey, crlKey, mftDigest, crlDigest, hasIssues)) <- rows ]
         claimants <- query conn 
             "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
         pure (taName, BucketBase (fst <$> listToMaybe heads) (maybe 0 snd $ listToMaybe heads) (Map.fromList buckets) 
@@ -1252,15 +1252,15 @@ manifestOf mftKey crlKey mftDigest crlDigest =
 -- | What a partial run reads of a bucket, the entry is decoded when it's used
 storedBucketColumns :: Query
 storedBucketColumns =
-    "SELECT ski, cert_key, parent_ski, content_hash, next_change, mft_key, crl_key, mft_digest, crl_digest, entry \
-    \FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL "
+    "SELECT ski, cert_key, parent_ski, content_hash, next_change, mft_key, crl_key, mft_digest, crl_digest, \
+    \state IS NOT NULL, entry FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL "
 
 storedBucketRow :: (SKI, ObjectKey, Maybe SKI, Hash, Int64)
-                :. (Maybe ObjectKey, Maybe ObjectKey, Maybe Hash, Maybe Hash, BS.ByteString)
+                :. (Maybe ObjectKey, Maybe ObjectKey, Maybe Hash, Maybe Hash, Bool, BS.ByteString)
                 -> (SKI, StoredBucket)
-storedBucketRow ((ski, certKey, parentSki, hash, nextChange) :. (mftKey, crlKey, mftDigest, crlDigest, entry)) =
+storedBucketRow ((ski, certKey, parentSki, hash, nextChange) :. (mftKey, crlKey, mftDigest, crlDigest, hasIssues, entry)) =
     (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange)
-            (manifestOf mftKey crlKey mftDigest crlDigest) $ Just $ BucketDetails (deserialiseCompressed entry))
+            (manifestOf mftKey crlKey mftDigest crlDigest) hasIssues $ Just $ BucketDetails (deserialiseCompressed entry))
 
 -- | The current buckets of a TA with these keys (§3.4, step 1)
 getStoredBuckets :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI StoredBucket)

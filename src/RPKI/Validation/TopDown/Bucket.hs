@@ -199,6 +199,8 @@ data StoredBucket = StoredBucket {
         contentHash :: Hash,
         nextChange  :: EarliestValidityChange,
         manifest    :: Maybe BucketManifest,
+        -- | The CA reported issues, they may be about its manifest or CRL
+        hasIssues   :: Bool,
         -- | Read only for the TAs that are validated partially
         details     :: Maybe BucketDetails
     }

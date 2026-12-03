@@ -770,7 +770,7 @@ shouldPlanPartialRuns :: HU.Assertion
 shouldPlanPartialRuns = do
     let ski n = SKI $ mkKI $ BS.replicate 20 n
         keys = Set.fromList . map ski
-        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing Nothing
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing False Nothing
         stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
                                 (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
     HU.assertEqual "A key without a bucket is its issuers' that have one"
@@ -794,7 +794,7 @@ shouldFindUnaskedChanges :: HU.Assertion
 shouldFindUnaskedChanges = do
     let ski n = SKI $ mkKI $ BS.replicate 20 n
         keys = Set.fromList . map ski
-        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing Nothing
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing False Nothing
         stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
                                 (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
         changed n parent = (ski n, ski <$> parent, objectKey 1)
@@ -848,12 +848,16 @@ shouldFindChangedKeys = do
         keys  = Set.fromList . map ski
         manifest = BucketManifest (objectKey 1) (objectKey 2) (testHash "mft") (testHash "crl")
         bucket nextChange = StoredBucket (objectKey 3) Nothing (Hash mempty) 
-                                (EarliestValidityChange $ Instant nextChange) (Just manifest) Nothing
-        stored = Map.fromList [ (ski 1, bucket 2000), (ski 2, bucket 2000), (ski 3, bucket 500) ]
+                                (EarliestValidityChange $ Instant nextChange) (Just manifest) False Nothing
+        stored = Map.fromList [ (ski 1, bucket 2000), (ski 2, bucket 2000), (ski 3, bucket 500),
+                                (ski 5, bucket 2000 & #hasIssues .~ True) ]
     HU.assertEqual "Re-issued manifests and CRLs change nothing"
         mempty
         (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "mft"),
                                   ObjectChange (aki 1) (CrlDigest $ testHash "crl") ])
+    HU.assertEqual "Unless the CA reported issues, they may be about the ones replaced"
+        (keys [5])
+        (changedKeys stored [ ObjectChange (aki 5) (ManifestDigest $ testHash "mft") ])
     HU.assertEqual "Other ones do, and so does anything else"
         (keys [1, 2, 4])
         (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "new"),
