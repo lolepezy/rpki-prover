@@ -689,15 +689,13 @@ validateCaNoLimitChecks
             -- missing manifests, so just don't go there.
             unless (all ((== Pending) . snd) caFetcheables) $ do   
                 let primaryUrl = getPrimaryRepositoryUrl publicationPoints fetcheablePPs
-                let validateWithPpScope =
-                        vFocusOn PPFocus primaryUrl $
-                            metricFocusOn PPFocus primaryUrl $
-                                validateCaNoFetch appContext topDownContext ca
-                case ca of
-                    CaFull c ->
-                        vFocusOnLocated c validateWithPpScope
-                    CaShort c ->
-                        vFocusOn ObjectFocus (c ^. #key) validateWithPpScope
+                certKey <- case ca of
+                    CaFull c  -> roTxT database $ \tx -> DB.getKeyByHash tx (getHash c)
+                    CaShort c -> pure $ Just $ c ^. #key
+                focusOnCa topDownContext ca certKey $
+                    vFocusOn PPFocus primaryUrl $
+                        metricFocusOn PPFocus primaryUrl $
+                            validateCaNoFetch appContext topDownContext ca certKey
   where
     -- Nothing has been fetched for the CA and some of its PPs that can be fetched
     -- haven't been tried yet, e.g. the rsync fallback after a failed RRDP fetch,
@@ -739,24 +737,26 @@ validateCaNoLimitChecks
 validateCaNoFetch :: (ValidatorIO es, Concurrent :> es) => AppContext
                 -> TopDownContext 
                 -> Ca 
+                -- | The key of the certificate, if it is in the cache
+                -> Maybe ObjectKey
                 -> Eff es ()
 validateCaNoFetch
     appContext
     topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. }
-    ca = do 
+    ca caCertKey = do 
     
     case ca of 
         CaFull c ->
-            vFocusOnLocated c $ do
+            focusOnCa topDownContext ca caCertKey $ do
                 increment $ topDownCounters.originalCa
-                certKey <- markAsUsedByHash appContext topDownContext (getHash c)                         
+                for_ caCertKey $ markAsUsed topDownContext
                 -- Do not validate locations of the TA certificates, these locations come from TAL
                 -- so there is no point to warn about multiple locations.
                 unless (currentPathDepth == 0) $ validateObjectLocations c
                 ValidityPeriod {..} <- validateObjectValidityPeriod (c ^. #payload) now
                 rememberNotValidAfter topDownContext notAfter
                 oneMoreCert
-                validateChildrenOf (getSKI c) certKey
+                validateChildrenOf (getSKI c) caCertKey
         CaShort c -> 
             vFocusOn ObjectFocus (c ^. #key) $ do            
                 increment $ topDownCounters.shortcutCa 
@@ -1090,11 +1090,10 @@ manifestFullValidation
     appContext@AppContext {..}
     topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. }
     fullCa
-    keyedMft@(Keyed locatedMft@(Located mftLocations mft) mftKey)
+    keyedMft@(Keyed locatedMft@(Located _ mft) mftKey)
     mftShortcut childrenToValidate childrenAki = do
-    let uniqueFocusOn = case mftLocations of
-            Just ls -> vUniqueFocusOn LocationFocus (getURL $ pickLocation ls)
-            Nothing -> vUniqueFocusOn HashFocus (getHash mft)
+    -- By its key, as the manifest of a shortcut is (decision 7)
+    let uniqueFocusOn = vUniqueFocusOn ObjectFocus mftKey
     -- The focus of the manifest is only around the checks of the manifest and
     -- its CRL, the children are validated in the scope of the CA, as they are
     -- when they're collected from the shortcut (decision 7). Otherwise what is
@@ -1265,7 +1264,8 @@ findAndValidateCrl
 
                     Just (Keyed locatedCrl@(Located _ (WellStructuredRO (CrlRO crl))) crlKey) -> do
                         markAsUsed topDownContext crlKey
-                        vFocusOnLocated locatedCrl $ do
+                        -- By its key, as the CRL of a shortcut is (decision 7)
+                        vFocusOn ObjectFocus crlKey $ do
                             validateObjectLocations locatedCrl
                             checkCrlLocation locatedCrl mft.eeCert
                             validatedCrl <- validateCrl now crl fullCa
@@ -1553,9 +1553,9 @@ validateLocationForShortcut
                 -- That's weird and it means DB inconsitency
                 integrityError appContext
                     [i|Referential integrity error, can't find locations for the object #{key} known to have several.|]
+            -- In the scope of the object, as for one validated in full
             Just locations ->
-                vFocusOn LocationFocus (getURL $ pickLocation locations) $
-                    validateObjectLocations locations
+                validateObjectLocations locations
 
 
 {-
@@ -1576,7 +1576,8 @@ validateChildObject
     appContext@AppContext {..}
     topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. }
     fullCa (Keyed child@(Located locations childRo) childKey) fileName validCrl =
-    vFocusOnLocated child $ case childRo of
+    -- By its key, as a child collected from the shortcut is (decision 7)
+    vFocusOn ObjectFocus childKey $ case childRo of
         CerRO childCert -> validCaChild childCert
 
         RoaRO roa -> validLeaf $ do
@@ -1959,6 +1960,18 @@ integrityError :: ValidatorIO es => AppContext -> Text -> Eff es a
 integrityError AppContext {..} message = do     
     logError logger message
     appError $ ValidationE $ ReferentialIntegrityError message  
+
+-- | Where a CA is in the path of what is reported under it: by the key of its
+-- certificate, whether it's entered from its shortcut or from the certificate,
+-- so that the path doesn't depend on how it's entered (decision 7). The API
+-- shows a key as a link to the object, as it does a location. The TA
+-- certificate is where its TAL says.
+focusOnCa :: Validator es => TopDownContext -> Ca -> Maybe ObjectKey -> Eff es r -> Eff es r
+focusOnCa TopDownContext {..} ca certKey =
+    case (ca, certKey) of
+        (CaShort c, _)                            -> vFocusOn ObjectFocus (c ^. #key)
+        (CaFull _, Just k) | currentPathDepth > 0 -> vFocusOn ObjectFocus k
+        (CaFull c, _)                             -> vFocusOnLocated c
 
 -- Same as vFocusOn but it checks that there are no duplicates in the scope focuses, 
 -- i.e. we are not returning to the same object again. That would mean we have detected

@@ -53,8 +53,8 @@ data CaEntry = CaEntry {
         verifiedResources :: Maybe (VerifiedRS PrefixesAndAsns),
         overclaiming      :: Bool,
         -- | The CA was validated from its shortcut, not from its certificate.
-        -- The two report under different scopes, so a CA is resumed the way 
-        -- it was entered (§3.4, step 3).
+        -- A CA is resumed the way it was entered (§3.4, step 3). Both report
+        -- under the same scopes (decision 7, `focusOnCa`).
         viaShortcut       :: Bool
     }
     deriving stock (Show, Eq, Ord, Generic)
