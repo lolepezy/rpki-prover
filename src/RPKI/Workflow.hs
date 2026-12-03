@@ -685,7 +685,9 @@ data RunBase = RunBase {
         -- | The CAs of a TA that changed since its buckets were saved and the
         -- due ones, what a partial run is asked for. A run of the whole TA 
         -- has them for the safety net (Phase 4).
-        asked  :: Map TaName (Set.Set SKI)
+        asked  :: Map TaName (Set.Set SKI),
+        -- | The head of the change log when the run started
+        logHead :: Int64
     }
     deriving stock (Generic)
 
@@ -725,7 +727,8 @@ readRunBase AppContext {..} now taNames requests =
                                         case requestOf ta of 
                                             ValidateSome _ -> False
                                             _              -> True ],
-                asked  = asked
+                asked   = asked,
+                logHead = logHead
             }
   where
     requestOf ta = Map.findWithDefault ValidateWhole ta requests
@@ -754,15 +757,25 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate requests = 
 
     -- The safety net (Phase 4): what a run of the whole TA changed that a 
     -- partial run, asked for the same changes, wouldn't have reached
+    let checked = [ (ta, w, dirty, base)
+                  | (ta, w) <- Map.toList bucketWrites
+                  , Map.lookup ta scopes == Just WholeTa
+                  , maybe False (^. #validatedWhole) $ Map.lookup ta results
+                  , Just dirty <- [Map.lookup ta asked]
+                  , Just base  <- [Map.lookup ta bucketBases] ]
+    -- A fetch that committed during the run may have given it objects past
+    -- the head of the log it started from, their CAs count as asked for too
+    lateKeys <- if null checked then pure mempty else DB.roTxT database $ \tx -> do
+        headAfter <- DB.getChangeLogHead tx
+        late <- if headAfter > logHead
+                    then DB.getObjectChanges tx logHead (min headAfter (logHead + maxLoggedChanges))
+                    else pure []
+        pure $ Set.fromList [ SKI ki | (_, ObjectChange (AKI ki) _) <- late ]
     let unaskedAll = Map.fromList 
-            [ (ta, (unaskedChanges (base ^. #buckets) dirty 
+            [ (ta, (unaskedChanges (base ^. #buckets) (dirty <> lateKeys)
                         [ (b ^. #key . #ski, b ^. #entry . #parentSki, b ^. #entry . #certKey) | b <- w ^. #changed ]
                         (w ^. #deleted), w))
-            | (ta, w) <- Map.toList bucketWrites
-            , Map.lookup ta scopes == Just WholeTa
-            , maybe False (^. #validatedWhole) $ Map.lookup ta results
-            , Just dirty <- [Map.lookup ta asked]
-            , Just base  <- [Map.lookup ta bucketBases] ]
+            | (ta, w, dirty, base) <- checked ]
     -- Of those, the ones with other payloads, issues or publication points. 
     -- The others are built from another manifest or CRL with the same 
     -- objects, which isn't a reason for a partial run to validate a CA again 
