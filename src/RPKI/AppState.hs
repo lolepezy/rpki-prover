@@ -3,11 +3,13 @@
 module RPKI.AppState where
     
 import           Effectful
-import           Control.Concurrent.STM    
+import           Control.Concurrent.MVar
+import           Control.Concurrent.STM
 import           Control.DeepSeq
 import           Control.Lens hiding (filtered)
 import           Control.Monad (join)
 import           Data.Maybe (fromMaybe)
+import qualified Data.ByteString.Lazy             as LBS
 
 import           Data.Foldable                    (toList)
 import           Data.Set                         (Set)
@@ -21,6 +23,7 @@ import           RPKI.AppMonad
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
 import           RPKI.AppTypes
+import           RPKI.BucketIndex
 import           RPKI.Logging
 import           RPKI.SLURM.SlurmProcessing
 import           RPKI.SLURM.Types
@@ -28,6 +31,7 @@ import           RPKI.Repository
 import           RPKI.Reporting
 import           RPKI.Time
 import           Data.Hourglass (Seconds(..))
+import           RPKI.Metrics.Metrics (GroupedMetric)
 import           RPKI.Metrics.System
 import           RPKI.RTR.Types
 import           RPKI.RTR.UniqueVrps
@@ -89,7 +93,17 @@ data AppState = AppState {
         -- Workers whose last run exceeded one of their limits, keyed by
         -- the worker type name and the scope the worker ran in, see
         -- 'workerLimitProblems'.
-        workerLimits :: TVar (Map.Map (Text, VScope) Validations)
+        workerLimits :: TVar (Map.Map (Text, VScope) Validations),
+
+        -- What RTR serves of the buckets of the CAs, see 'RPKI.BucketIndex'.
+        -- Loading it at start-up and bringing it up to date after a validation
+        -- happen one at a time (C2).
+        bucketIndex :: MVar BucketIndex,
+
+        -- The main page of the UI of the latest version, rendered when the
+        -- version is published and kept gzipped, so that it's served at once,
+        -- and the metrics of the version that it shows
+        renderedMainPage :: TVar (Maybe RenderedPage)
         
     } deriving stock (Generic)
 
@@ -198,9 +212,18 @@ erikRelayHealthDetails AppState {..} configured = liftIO $ do
          | relay <- configured
          , let h = fromMaybe newRelayHealth $ Map.lookup relay health ]
 
+data RenderedPage = RenderedPage {
+        version :: WorldVersion,
+        gzipped :: LBS.ByteString,
+        -- | What /api/metrics gives for the version
+        metrics :: GroupedMetric ValidationMetric
+    }
+    deriving stock (Generic)
+
 newAppState :: IO AppState
 newAppState = do        
     Now now <- thisInstant
+    bucketIndex <- newMVar emptyBucketIndex
     atomically $ do 
         world       <- newTVar Nothing
         validated   <- newTVar emptyRtrPayloads
@@ -215,6 +238,7 @@ newAppState = do
         systemProblems <- newTVar mempty
         erikRelayHealth <- newTVar mempty
         workerLimits <- newTVar mempty
+        renderedMainPage <- newTVar Nothing
         let readSlurm = Nothing
         pure AppState {..}
                     
@@ -239,6 +263,18 @@ workerLimitProblems AppState {..} = do
 
 newWorldVersion :: IO WorldVersion
 newWorldVersion = instantToVersion . unNow <$> thisInstant        
+
+-- | A version after the latest one, even if the clock is behind it, e.g. it
+-- stepped back after a reboot. Stored buckets are valid in intervals of 
+-- versions, so versions of validations must only increase (C3).
+newWorldVersionAfter :: Maybe WorldVersion -> IO WorldVersion
+newWorldVersionAfter latest = nextWorldVersion latest . unNow <$> thisInstant
+
+nextWorldVersion :: Maybe WorldVersion -> Instant -> WorldVersion
+nextWorldVersion latest now = 
+    case latest of 
+        Nothing -> instantToVersion now
+        Just v  -> max (instantToVersion now) (asVersion $ versionToInt v + 1)
 
 completeVersion :: AppState -> WorldVersion -> RtrPayloads -> Maybe Slurm -> STM RtrPayloads
 completeVersion AppState {..} worldVersion rtrPayloads slurm = do 

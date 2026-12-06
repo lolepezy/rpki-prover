@@ -31,7 +31,8 @@ data PrometheusMetrics = PrometheusMetrics {
         fetchStatus       :: Vector Text Gauge,
         uniqueVrpCounter  :: Vector Text Gauge,
         validObjectNumberPerTa   :: Vector (Text, Text) Gauge,
-        validObjectNumberPerRepo :: Vector (Text, Text) Gauge
+        validObjectNumberPerRepo :: Vector (Text, Text) Gauge,
+        unaskedBuckets           :: Vector Text Gauge
     }
     deriving (Generic)
 
@@ -69,6 +70,11 @@ createPrometheusMetrics Config {..} = do
     validObjectNumberPerRepo <- register
             $ vector ("repository", "type")
             $ gauge (Info (metricsPrefix <> "object_total") "Number of valid objects of different types per repository")
+    unaskedBuckets <- register
+            $ vector ("trustanchor" :: Text)
+            $ gauge (Info (metricsPrefix <> "full_validation_unasked_changes") 
+                          ("CAs whose buckets the last validation of the whole TA changed although no change " <> 
+                           "of an object asked for them; anything but 0 points to a missed revalidation"))
 
     pure $ PrometheusMetrics {..}
 
@@ -82,9 +88,23 @@ updatePrometheusForRepository rpkiUrl downloadTime_ PrometheusMetrics {..} = do
     withLabel downloadTime uri $ flip setGauge $ fromIntegral $ unTimeMs downloadTime_
 
 
-updatePrometheus :: (MonadIO m, MonadMonitor m) => Metrics -> PrometheusMetrics -> WorldVersion -> m ()
-updatePrometheus rm PrometheusMetrics {..} _ = do    
+-- | The safety net (Phase 4): the buckets the last run of the whole TA 
+-- changed that no change asked for
+updateUnaskedBuckets :: (MonadIO m, MonadMonitor m) => PrometheusMetrics -> TaName -> Int -> m ()
+updateUnaskedBuckets PrometheusMetrics {..} (TaName ta) n = 
+    withLabel unaskedBuckets ta $ flip setGauge $ fromIntegral n
+
+
+-- | The metrics of a run, with the counts that are kept apart from them, 
+-- the ones of the buckets of the TAs, per TA and per repository
+updatePrometheus :: (MonadIO m, MonadMonitor m) => 
+                    Metrics 
+                    -> (MonoidalMap.MonoidalMap TaName ValidationMetric, MonoidalMap.MonoidalMap RpkiURL ValidationMetric)
+                    -> PrometheusMetrics -> WorldVersion -> m ()
+updatePrometheus rm (byTa, byRepository) PrometheusMetrics {..} _ = do    
     let grouped = groupedValidationMetric rm
+                    & #byTa %~ (<> byTa)
+                    & #byRepository %~ (<> byRepository)
     
     forM_ (MonoidalMap.toList $ grouped ^. #byTa) $ \(TaName name, metric) ->
         setObjectMetricsPerUrl validObjectNumberPerTa name 

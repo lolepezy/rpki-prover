@@ -162,6 +162,7 @@ common shared
     , wai
     , wai-extra
     , warp
+    , zlib
     , xeno
 
 library
@@ -172,6 +173,7 @@ library
       RPKI.AppMonadUtil
       RPKI.AppState
       RPKI.AppTypes
+      RPKI.BucketIndex
       RPKI.Config
       RPKI.Cpu
       RPKI.Domain
@@ -252,7 +254,9 @@ library
       RPKI.Validation.ObjectValidation
       RPKI.Validation.ResourceValidation
       RPKI.Validation.TopDown
+      RPKI.Validation.TopDown.Bucket
       RPKI.Validation.TopDown.Context
+      RPKI.Validation.TopDown.Partial
       RPKI.Validation.TopDown.Shortcuts
       RPKI.Validation.TopDown.TaCert
       RPKI.Validation.Types
@@ -379,6 +383,7 @@ test-suite rpki-prover-test
       -O2
   build-depends:
       rpki-prover
+    , ghc-heap
     , wreq
 
 benchmark unique-vrp-count-bench

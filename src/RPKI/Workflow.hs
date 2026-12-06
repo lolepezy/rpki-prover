@@ -4,8 +4,12 @@
 module RPKI.Workflow (
     runValidatorWorkflow,
     runValidation,
+    ValidationRequest(..),
+    RunBase(..),
+    readRunBase,
     runCacheCleanup,
-    rollBackLongTransactions
+    rollBackLongTransactions,
+    catchUpBucketIndex
 ) where
 
 import           Control.Concurrent              as Conc
@@ -31,18 +35,22 @@ import           Data.Hourglass
 import           Data.Time.Clock                 (NominalDiffTime, diffUTCTime, getCurrentTime)
 
 import           Data.String.Interpolate.IsString
+import           Data.Int                         (Int64)
+import           GHC.Generics                     (Generic)
 import           System.Exit
 import           System.Directory
 import           System.FilePath                  ((</>))
 import           System.Posix.Signals
 
 import           RPKI.AppState
+import           RPKI.BucketIndex
+import           RPKI.RTR.UniqueVrps (countUniqueVrps, toUniqueVrps)
 import           RPKI.AppMonad
 import           RPKI.AppTypes
 import           RPKI.Config
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
-import           RPKI.RTR.Types (emptyRtrPayloads)
+import           RPKI.RTR.Types (RtrPayloads, emptyRtrPayloads)
 import           RPKI.Messages
 import           RPKI.Reporting
 import           RPKI.Fetch.Fetch
@@ -55,10 +63,14 @@ import qualified RPKI.Store.Database               as DB
 import qualified RPKI.Store.SQLite                 as SQLite
 import           RPKI.Store.AppSqliteStorage       (checkpointDatabase, runMaintenance)
 import           RPKI.Validation.TopDown
+import           RPKI.Validation.TopDown.Bucket (BucketSummary, RevalidationScope (..), ValidationRequest (..))
+import           RPKI.Validation.TopDown.Partial (changedKeys, maxLoggedChanges, unaskedChanges)
+import           RPKI.Store.Types                (ObjectChange (..))
 
 import           RPKI.AppContext
 import           RPKI.Metrics.Prometheus
 import           RPKI.RRDP.Types
+import           RPKI.Repository                 (repositoryCount)
 import           RPKI.TAL
 import           RPKI.Util                     
 import           RPKI.Time
@@ -72,7 +84,8 @@ import qualified UnliftIO.Exception              as UIO
 {- 
     Fully asynchronous execution.
 
-    - Every TA is validated at least every revalidationInterval.
+    - Every TA is validated whole at least every wholeValidationInterval, or 
+      every revalidationInterval without partial validation (`wholeValidationEvery`).
 
     - Validation creates a list of repositories mentioned in the certificates.
 
@@ -80,7 +93,8 @@ import qualified UnliftIO.Exception              as UIO
 
     - After every fetch, the TAs that use the repository are revalidated if 
       the manifests the fetch stored change what the last validation found, 
-      i.e. differ from the manifest shortcuts of their CAs: now, or when such 
+      i.e. differ from the manifest shortcuts of their CAs, or a run would
+      validate their CAs again by the rule of their buckets: now, or when such
       a manifest becomes current (RPKI.Workflow.Revalidation). A manifest 
       whose objects aren't all stored yet waits for them, and any new object 
       other than a manifest or a CRL is a reason to revalidate as well, so it
@@ -88,6 +102,12 @@ import qualified UnliftIO.Exception              as UIO
 
     - A TA is also revalidated right after the first object of its validated
       tree expires or becomes valid.
+
+    - Such a validation is of the CAs that changed, as the change log and the
+      validity of the objects in their buckets tell (PER-CA-REVALIDATION.md). 
+      A TA is validated whole on its first run, when its certificate changes, 
+      at least every wholeValidationInterval, after a run that failed and when partial 
+      validation is off.
 
     - A TA is validated not more often than every minimalRevalidationInterval.
     
@@ -146,7 +166,8 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
   where
     allTaNames = map getTaName tals
 
-    revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval
+    -- The periodic validation is of the whole TA (Phase 5.2)
+    wholeInterval = wholeValidationEvery config
 
     checkpointPeriodically = forever $ do 
         threadDelay $ toMicroseconds $ config ^. typed @StorageConfig . #walCheckpointInterval
@@ -155,24 +176,28 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
     revalidate workflowShared = 
         race_
             (triggeredValidationLoop FirstRun mempty)
-            (revalidateWhenDue logger revalidationInterval
+            (revalidateWhenDue logger wholeInterval
                 (workflowShared ^. #nextValidation) (workflowShared ^. #tasToValidate))
 
       where
         -- `retried` are the TAs that this run validates again after a run that failed
         triggeredValidationLoop run retried = do 
-            talsToValidate <- waitForTasToValidate            
-            worldVersion   <- newWorldVersion            
-            validated      <- validateTAs workflowShared worldVersion talsToValidate
+            (talsToValidate, requested) <- waitForTasToValidate            
+            latestVersion  <- DB.roTxT database DB.getLatestVersion
+            worldVersion   <- newWorldVersionAfter latestVersion
+            let requests | partialValidationAllowed config = requested
+                         | otherwise      = ValidateWhole <$ requested
+            validated      <- validateTAs workflowShared worldVersion talsToValidate requests
 
             -- A run that failed loses what asked for its TAs, so they are asked
             -- for again. Only once: a failure that happens again isn't likely 
             -- to go away by itself, and then the TAs wait until they are due.
+            -- Whole, since the CAs the failed run was after aren't known here.
             let again | validated = mempty
                       | otherwise = Set.fromList (map getTaName talsToValidate) `Set.difference` retried
             unless (Set.null again) $ do
                 logInfo logger [i|Will validate #{Set.toList again} again after the failure.|]
-                requestRevalidation (workflowShared ^. #tasToValidate) again
+                requestRevalidation (workflowShared ^. #tasToValidate) $ Map.fromSet (const ValidateWhole) again
 
             case config ^. #proverRunMode of     
                 ServerMode -> scheduleNextAndLoop again
@@ -209,14 +234,19 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                                 Set.fromList . map (getTaName . (^. #tal)) <$> DB.getTAs tx
                             pure $ filter ((`Set.member` cached) . getTaName) tals
 
+                -- The first run is of whole TAs (C1): the configuration or the
+                -- program may have changed since the buckets were saved
                 atomically $
                     case readyForFirstRun of
-                        _ : _ -> reset >> pure readyForFirstRun
-                        []    -> do 
-                            tas <- readTVar (workflowShared ^. #tasToValidate)
-                            when (Set.null tas) retry
+                        _ : _ -> do 
                             reset
-                            pure $ filter (\tal -> getTaName tal `Set.member` tas) tals                           
+                            pure (readyForFirstRun, Map.fromList [ (getTaName tal, ValidateWhole) | tal <- readyForFirstRun ])
+                        []    -> do 
+                            requests <- readTVar (workflowShared ^. #tasToValidate)
+                            when (Map.null requests) retry
+                            reset
+                            let talsToValidate = filter (\tal -> getTaName tal `Map.member` requests) tals
+                            pure (talsToValidate, requests `Map.restrictKeys` Set.fromList (map getTaName talsToValidate))
               where
                 reset = writeTVar (workflowShared ^. #tasToValidate) mempty
                     
@@ -332,9 +362,11 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         let clockTime = durationMs startUpTime now
         pushSystem logger $ resourceUsageMetric "root" clockTime stats
 
-    validateTAs workflowShared worldVersion talsToValidate = do  
+    validateTAs workflowShared worldVersion talsToValidate requests = do  
         let taNames = map getTaName talsToValidate
-        logInfo logger [i|Validating TAs #{taNames}, world version #{worldVersion} |]
+            asked request = [ ta | ta <- taNames, Map.findWithDefault ValidateWhole ta requests == request ]
+        logInfo logger $ [i|Validating TAs #{taNames}, world version #{worldVersion}, |] <>
+                         [i|whole: #{asked ValidateWhole}, the CAs that changed: #{asked ValidateChanged}|]
         
         (result, elapsed) <- timedMS processTALs            
         -- The ones that came before there was any version to add them to
@@ -349,7 +381,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
         pure $ isJust result
       where
         processTALs = do
-            (z, workerVS) <- runValidationWorker worldVersion talsToValidate
+            (z, workerVS) <- runValidationWorker worldVersion talsToValidate requests
 
             -- Workers that exceeded their limits are not about any TA, 
             -- so they go to the common validations of the version.
@@ -359,58 +391,106 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
             let reportError message = do 
                     logError logger message
                     let commonVS = workerVS <> limitsVS
+                    -- Added to, not replaced: the worker may have saved the 
+                    -- version before it failed (C2)
                     DB.rwTxT database $ \tx -> do
-                        DB.saveValidationVersion tx worldVersion mempty commonVS
-                    updatePrometheus (commonVS ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion
+                        DB.addCommonValidations tx worldVersion commonVS
+                    updatePrometheus (commonVS ^. typed) mempty (workflowShared ^. #prometheusMetrics) worldVersion
                     pure Nothing
 
             case z of 
-                Left e -> 
-                    reportError [i|Validator process failed: #{e}.|]                    
+                Left e -> do
+                    r <- reportError [i|Validator process failed: #{e}.|]
+                    -- C2: the worker may have saved the version before it failed
+                    (idx, changedTas) <- catchUpBucketIndex appContext
+                    case idx ^. #version of 
+                        Just savedVersion | not (Set.null changedTas) -> do 
+                            logInfo logger [i|The validator saved version #{savedVersion} before it failed, it is served.|]
+                            Just . snd <$> publish savedVersion idx mempty
+                        _ -> 
+                            pure r
 
-                Right (ValidationResult vs discovered) -> do
-                    adjustFetchers appContext (fmap (^. #discoveredRepositories) discovered) workflowShared
+                Right (ValidationResult vs outsideBuckets) -> do
+                    ((idx, changedTas), elapsed) <- timedMS $ catchUpBucketIndex appContext
+                    let indexVersion = idx ^. #version
+                    logDebug logger $ [i|Brought the bucket index up to version #{indexVersion}, |] <>
+                                      [i|changed TAs: #{Set.toList changedTas}, took #{elapsed}ms.|]
+
+                    -- §3.6: what the TAs found is in their buckets, the worker
+                    -- gives what isn't
+                    let discovered = Map.mapWithKey (\ta r -> withBuckets (taSummary idx ta) r) outsideBuckets
+                    for_ (Map.toList discovered) $ \(ta, r) -> do
+                        let pending = r ^. #pendingCas
+                        when (pending > 0) $
+                            logDebug logger [i|#{ta}: #{pending} CA(s) with nothing fetched and publication points not tried yet.|]
+
+                    -- §3.4: a run of some CAs can't tell whether its TA went over the 
+                    -- limits of a TA, the buckets of the TA can. One that did is validated
+                    -- whole, which cuts it where the limits do, and the repositories it 
+                    -- found wait for that.
+                    let overLimits = Map.keysSet $ Map.filterWithKey 
+                            (\ta r -> not (r ^. #validatedWhole) && overTaLimits (config ^. typed @ValidationConfig) (taSummary idx ta) r) discovered
+                    unless (Set.null overLimits) $ do 
+                        logWarn logger $ [i|#{Set.toList overLimits} went over the limits of a TA in a run of some |] <> 
+                                         [i|of their CAs, will validate them whole.|]
+                        requestRevalidation (workflowShared ^. #tasToValidate) $ Map.fromSet (const ValidateWhole) overLimits
+
+                    adjustFetchers appContext 
+                        (fmap (^. #discoveredRepositories) $ discovered `Map.withoutKeys` overLimits) workflowShared
+
+                    -- The safety net (Phase 4)
+                    for_ (Map.toList discovered) $ \(ta, r) -> 
+                        for_ (r ^. #unaskedBuckets) $ 
+                            updateUnaskedBuckets (workflowShared ^. #prometheusMetrics) ta
                     -- What this validation found replaces what the previous ones did
+                    let validatedAt = versionToInstant worldVersion
+                        dueAfter r  = dueAfterValidation wholeInterval validatedAt 
+                                        (r ^. #validatedWhole) (r ^. #earliestValidityChange)
                     atomically $ do
-                        modifyTVar' (workflowShared ^. #nextValidation) $ Map.union $
-                            fmap (dueAfterValidation revalidationInterval (versionToInstant worldVersion)
-                                    . (^. #earliestValidityChange))
-                                discovered
+                        modifyTVar' (workflowShared ^. #nextValidation) $ \dues -> 
+                            Map.foldlWithKey' 
+                                (\ds ta r -> Map.insert ta (dueAfter r $ Map.findWithDefault 
+                                                (dueFirst wholeInterval validatedAt) ta ds) ds) 
+                                dues discovered
                         modifyTVar' (appState ^. #rsyncPublicationPoints) $ Map.union $
                             fmap (^. #rsyncPublicationPoints) discovered
                     atomically $ modifyTVar' (workflowShared ^. #pendingCas) $ Map.union $
                         fmap (^. #pendingCas) discovered
 
-                    -- The worker has saved the version, SLURM is read and
-                    -- stored for it here since the worker doesn't read files.
-                    -- Workers' limit problems are added to it here as well.
-                    (slurmVS, maybeSlurm) <- reReadSlurm appContext
-                    let commonVS = slurmVS <> limitsVS
-                    when (isJust maybeSlurm || commonVS /= mempty) $
-                        DB.rwTxT database $ \tx -> do
-                            for_ maybeSlurm $ DB.saveSlurm tx worldVersion
-                            DB.addCommonValidations tx worldVersion commonVS
+                    (commonVS, !q) <- publish worldVersion idx limitsVS
 
                     let topDownState = workerVS <> vs <> commonVS
                     logDebug logger [i|Validation result: 
 #{formatValidations (topDownState ^. typed)}.|]
-                    updatePrometheus (topDownState ^. typed) (workflowShared ^. #prometheusMetrics) worldVersion                        
-                    
-                    (!q, elapsed) <- timedMS $ reReadAndUpdatePayloads maybeSlurm
-                    logDebug logger [i|Re-read payloads, took #{elapsed}ms.|]
+                    -- §3.6: the counts of the buckets of the TAs are in the index
+                    let fromBuckets = foldMap (\ta -> let s = taSummary idx ta 
+                                                      in (s ^. #metricsByTa, s ^. #metricsByRepository))
+                                              (Map.keys outsideBuckets)
+                    updatePrometheus (topDownState ^. typed) fromBuckets (workflowShared ^. #prometheusMetrics) worldVersion
                     pure $ Just q
           where
-            reReadAndUpdatePayloads maybeSlurm = do 
-                DB.roTxT database (\tx -> DB.getRtrPayloads tx worldVersion) >>= \case
-                    Nothing -> do 
-                        logError logger [i|Something weird happened, could not re-read VRPs.|]
-                        pure (emptyRtrPayloads, emptyRtrPayloads)
-                    Just rtrPayloads -> atomically $ do                                                    
-                        slurmedPayloads <- completeVersion appState worldVersion rtrPayloads maybeSlurm 
+            -- Serve the payloads of the buckets as the version. SLURM is read and
+            -- stored for it here since the worker doesn't read files, the unique 
+            -- VRP counts are added here since they're about all the TAs, and so
+            -- are the limit problems of workers.
+            publish version idx limitsVS = do
+                (slurmVS, maybeSlurm) <- reReadSlurm appContext
+                (r, elapsed) <- timedMS $ do
+                    let !rtrPayloads = rtrPayloadsOf idx
+                    -- Counted before the write transaction, it sorts all the VRPs
+                    countsVS <- uniqueVrpCountsState config idx rtrPayloads
+                    let commonVS = slurmVS <> limitsVS <> countsVS
+                    DB.rwTxT database $ \tx -> do
+                        for_ maybeSlurm $ DB.saveSlurm tx version
+                        DB.addCommonValidations tx version commonVS
+                    atomically $ do
+                        slurmedPayloads <- completeVersion appState version rtrPayloads maybeSlurm 
                         writeTVar (appState ^. #settled) . allSettled =<< readTVar (workflowShared ^. #pendingCas)
                         when (config ^. #withValidityApi) $
                             updatePrefixIndex appState slurmedPayloads
-                        pure (rtrPayloads, slurmedPayloads)
+                        pure (commonVS, (rtrPayloads, slurmedPayloads))
+                logDebug logger [i|Re-read payloads, took #{elapsed}ms.|]
+                pure r
                           
 
     -- Only TAs whose certificate actually changed (a first-ever download, or a
@@ -433,7 +513,9 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                         [i|changed = #{changed}, took #{elapsed}ms.|]
                     pure $ if changed then Just taName else Nothing
 
-        requestRevalidation (workflowShared ^. #tasToValidate) $ Set.fromList changedTaNames
+        -- A TA with another certificate is validated whole (§3.4)
+        requestRevalidation (workflowShared ^. #tasToValidate) $ 
+            Map.fromList [ (ta, ValidateWhole) | ta <- changedTaNames ]
 
     -- Delete objects in the store that were read by top-down validation 
     -- longer than `shortLivedCacheLifeTime` hours ago.
@@ -511,7 +593,7 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
 
     -- Workers for functionality running in separate processes.
     --     
-    runValidationWorker worldVersion talsToValidate =
+    runValidationWorker worldVersion talsToValidate requests =
         runValidatorIO (newScopes "validator") $
             runWorker appContext ValidationParams {..} Nothing
 
@@ -585,70 +667,169 @@ reReadSlurm AppContext {..} =
                 Right slurm ->
                     pure (vs, Just slurm)
 
+-- | What a run starts from
+data RunBase = RunBase {
+        -- | The buckets of the TAs as they are before the run, it writes 
+        -- what it changes in them (C3)
+        bases  :: Map TaName DB.BucketBase,
+        scopes :: Map TaName RevalidationScope,
+        -- | How far the change log is in the buckets of the TAs after the run.
+        -- A run asked for some CAs leaves it where it was.
+        seen   :: Map TaName Int64,
+        -- | The CAs of a TA that changed since its buckets were saved and the
+        -- due ones, what a partial run is asked for. A run of the whole TA 
+        -- has them for the safety net (Phase 4).
+        asked  :: Map TaName (Set.Set SKI),
+        -- | The head of the change log when the run started
+        logHead :: Int64
+    }
+    deriving stock (Generic)
+
+-- | Read in one transaction, so that the changes up to the head of the log 
+-- are the ones in the cache the run validates, and in its buckets after it.
+-- A TA without buckets, or with too many changes to go through, is 
+-- validated whole.
+readRunBase :: AppContext -> Instant -> [TaName] -> Map TaName ValidationRequest -> IO RunBase
+readRunBase AppContext {..} now taNames requests = 
+    DB.roTxT database $ \tx -> do
+        logHead <- DB.getChangeLogHead tx
+        heads   <- DB.getCurrentBuckets tx taNames $ Set.fromList taNames
+        let fromLog = Map.filterWithKey (\_ b -> 
+                            isJust (b ^. #headVersion)
+                            && logHead - b ^. #seenSeq <= maxLoggedChanges) heads
+        changes <- if Map.null fromLog 
+                    then pure []
+                    else DB.getObjectChanges tx (minimum $ map (^. #seenSeq) $ Map.elems fromLog) logHead
+        -- What changed and the buckets of their CAs, and the buckets that are due
+        asked <- fmap Map.fromList $ forM (Map.toList fromLog) $ \(ta, b) -> do
+            let taChanges = [ c | (s, c) <- changes, s > b ^. #seenSeq ]
+            stored <- DB.getStoredBuckets tx ta $ Set.toList $ Set.fromList 
+                        [ SKI ki | ObjectChange (AKI ki) _ <- taChanges ]
+            due    <- DB.getDueBuckets tx ta now
+            pure (ta, changedKeys stored taChanges <> due)
+        let scopes = Map.fromList [ (ta, scope) | ta <- taNames, 
+                        let scope = case requestOf ta of
+                                ValidateWhole     -> WholeTa
+                                ValidateSome keys -> SomeCas keys
+                                ValidateChanged   -> maybe WholeTa SomeCas $ Map.lookup ta asked ]
+        -- A partial run reads the buckets it needs when it needs them
+        bases <- DB.getCurrentBuckets tx taNames $ Map.keysSet $ Map.filter (/= WholeTa) scopes
+        pure RunBase {
+                bases  = bases,
+                scopes = scopes,
+                seen   = Map.fromList [ (ta, logHead) | ta <- taNames, 
+                                        case requestOf ta of 
+                                            ValidateSome _ -> False
+                                            _              -> True ],
+                asked   = asked,
+                logHead = logHead
+            }
+  where
+    requestOf ta = Map.findWithDefault ValidateWhole ta requests
+
 -- To be called by the validation worker process
 runValidation :: AppContext
             -> WorldVersion
             -> [TAL]
-            -> [TaName]
+            -- | How to validate the TAs, the ones that aren't here are validated whole
+            -> Map TaName ValidationRequest
             -> IO (ValidationState, Map TaName TaValidationResult)
-runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames = do           
+runValidation appContext@AppContext {..} worldVersion talsToValidate requests = do
 
-    results <- validateMultipleTAs appContext worldVersion talsToValidate
+    RunBase { bases = bucketBases, .. } <- 
+        readRunBase appContext (versionToInstant worldVersion) (map getTaName talsToValidate) requests
 
-    -- Save all the results into the database. SLURM is not read here, the 
-    -- main process applies it after re-reading the payloads.
-    ((deleted, updatedValidation), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
+    results <- validateMultipleTAs appContext worldVersion bucketBases scopes talsToValidate
 
-        let results' = addVersionPerTA results
-        updatedValidation <- addUniqueVrpCountsToMetrics tx results'
+    -- Hashing every bucket is done before the write transaction. A TA that 
+    -- didn't finish has only some of its buckets, the stored ones stay.
+    (bucketWrites, hashElapsed) <- timedMS $ do 
+        let writes = DB.prepareBucketWrites bucketBases seen $ 
+                        Map.mapMaybe (\r -> (, r ^. #claimants) <$> r ^. #buckets) results
+        void $ evaluate $ sum [ length w.changed + length w.deleted | w <- Map.elems writes ]
+        pure writes
 
-        let resultsToSave = toPerTA
-                $ map (\(ta, r) -> (ta, (r ^. typed, r ^. typed)))
-                $ Map.toList results'
+    -- The safety net (Phase 4): what a run of the whole TA changed that a 
+    -- partial run, asked for the same changes, wouldn't have reached
+    let checked = [ (ta, w, dirty, base)
+                  | (ta, w) <- Map.toList bucketWrites
+                  , Map.lookup ta scopes == Just WholeTa
+                  , maybe False (^. #validatedWhole) $ Map.lookup ta results
+                  , Just dirty <- [Map.lookup ta asked]
+                  , Just base  <- [Map.lookup ta bucketBases] ]
+    -- A fetch that committed during the run may have given it objects past
+    -- the head of the log it started from, their CAs count as asked for too
+    lateKeys <- if null checked then pure mempty else DB.roTxT database $ \tx -> do
+        headAfter <- DB.getChangeLogHead tx
+        late <- if headAfter > logHead
+                    then DB.getObjectChanges tx logHead (min headAfter (logHead + maxLoggedChanges))
+                    else pure []
+        pure $ Set.fromList [ SKI ki | (_, ObjectChange (AKI ki) _) <- late ]
+    let unaskedAll = Map.fromList 
+            [ (ta, (unaskedChanges (base ^. #buckets) (dirty <> lateKeys)
+                        [ (b ^. #key . #ski, b ^. #entry . #parentSki, b ^. #entry . #certKey) | b <- w ^. #changed ]
+                        (w ^. #deleted), w))
+            | (ta, w, dirty, base) <- checked ]
+    -- Of those, the ones with other payloads, issues or publication points. 
+    -- The others are built from another manifest or CRL with the same 
+    -- objects, which isn't a reason for a partial run to validate a CA again 
+    -- (decision 6), such a bucket is due when its manifest expires; or the CA
+    -- was entered another way, e.g. from its shortcut a run after its parent
+    -- had a new manifest, which the next run that validates the parent sees.
+    unasked <- fmap Map.fromList $ forM (Map.toList unaskedAll) $ \(ta, (ks, w)) -> do
+        stored <- if Set.null ks then pure mempty 
+                    else DB.roTxT database $ \tx -> DB.getBucketContents tx ta $ Set.toList ks
+        let new = Map.fromList [ (b ^. #key . #ski, DB.bucketContent b) 
+                               | b <- w ^. #changed, (b ^. #key . #ski) `Set.member` ks ]
+            changedContent = Set.filter (\k -> Map.lookup k stored /= Map.lookup k new) ks
+        unless (Set.null changedContent) $
+            logWarn logger $ [i|The run of all of #{ta} changed #{Set.size changedContent} bucket(s) that no change |] <>
+                             [i|in the log or in the validity of objects asked for, e.g. #{take 5 $ Set.toList changedContent}.|]
+        let builtAnew = Set.size ks - Set.size changedContent
+        when (builtAnew > 0) $
+            logDebug logger $ [i|The run of all of #{ta} built #{builtAnew} bucket(s) anew with what they had, |] <>
+                              [i|from another manifest or CRL or entering the CA another way.|]
+        pure (ta, changedContent)
 
-        DB.saveValidationVersion tx worldVersion
-            resultsToSave updatedValidation
+    -- The validations of the TAs, their payloads are in the buckets
+    let validationsToSave = toPerTA
+            $ map (\(ta, r) -> (ta, r ^. #topDownValidations))
+            $ Map.toList $ addVersionPerTA results
+
+    -- Save all the results into the database. SLURM is not read here, the
+    -- main process applies it after re-reading the payloads. Neither are the
+    -- unique VRP counts, it has all the VRPs.
+    ((deleted, savedBuckets), elapsed) <- timedMS $ DB.rwTxT database $ \tx -> do
+
+        DB.saveValidationVersion tx worldVersion validationsToSave mempty
+
+        savedBuckets <- DB.saveBuckets tx worldVersion bucketWrites
 
         -- We want to keep not more than certain number of latest versions in the DB,
         -- so after adding one, check if the oldest one(s) should be deleted.
         deleted <- DB.deleteOldestVersionsIfNeeded tx (config ^. #versionNumberToKeep)
 
-        let validations = updatedValidation <> snd (allTAs resultsToSave)
-
         forceSnapshotForReferencialIssues tx $ foldMap (^. #snapshotCandidates) results
 
-        pure (deleted, validations)
+        pure (deleted, savedBuckets)
 
     let deletedStr = case deleted of
             [] -> "none"
             _  -> show deleted
     logDebug logger [i|Saved payloads for the version #{worldVersion}, deleted #{deletedStr} oldest version(s) in #{elapsed}ms.|]
+    let DB.SavedBuckets { written = bucketsWritten, closed = bucketsClosed, refused = bucketsRefused } = savedBuckets
+    logDebug logger $ [i|Buckets: #{bucketsWritten} written, #{bucketsClosed} replaced or deleted, |] <> 
+                      [i|hashed in #{hashElapsed}ms.|]
+    unless (null bucketsRefused) $
+        logError logger $ [i|The buckets of #{bucketsRefused} were written by another run since this one |] <>
+                          [i|started, they are left as they are.|]
 
-    pure (updatedValidation, 
-        Map.map (\r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
-                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas)) results)
+    pure (allTAs validationsToSave,
+        Map.mapWithKey (\ta r -> TaValidationResult (r ^. #discoveredRepositories) (r ^. #rsyncPublicationPoints)
+                            (r ^. #earliestValidityChange) (getSum $ r ^. #pendingCas) (r ^. #validatedWhole)
+                            (Set.size <$> Map.lookup ta unasked)) results)
 
   where
-    addUniqueVrpCountsToMetrics tx results = do
-
-        previousVersion <- DB.previousVersion tx worldVersion
-
-        vrps <- forM allTaNames $ \taName -> do
-            case Map.lookup taName results of
-                Just p  -> pure (taName, toVrps $ p ^. typed)
-                Nothing -> case previousVersion of
-                        Nothing -> pure (taName, mempty)
-                        Just pv -> (taName, ) <$> DB.getVrpsForTA tx pv taName
-   
-        pure $ addUniqueVRPCount (toPerTA vrps) mempty
-      where
-        addUniqueVRPCount vrps !vs = let
-                vrpCountLens = typed @Metrics . #vrpCounts
-                (perTaCounts, allTasCount) = uniqueVrpCounts vrps
-                totalUnique = Count (fromIntegral allTasCount)
-                perTaUnique = fmap (Count . fromIntegral) perTaCounts
-            in vs & vrpCountLens . #totalUnique .~ totalUnique                
-                  & vrpCountLens . #perTaUnique .~ perTaUnique
 
     addVersionPerTA :: Map TaName TopDownResult -> Map TaName TopDownResult
     addVersionPerTA = 
@@ -733,41 +914,121 @@ runCacheCleanup appContext@AppContext {..} worldVersion = do
 
 -- | Load the state corresponding to the last completed validation version.
 -- 
+-- It's done under the lock of the bucket index, as bringing it up to date 
+-- after a validation is (C2). If the first validation has got there first, 
+-- what it has is newer.
 loadStoredAppState :: AppContext -> IO (Maybe WorldVersion)
 loadStoredAppState appContext@AppContext {..} = do
     Now now' <- thisInstant
     let revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval    
-    DB.roTxT database $ \tx ->
-        DB.getLatestVersion tx >>= \case
-            Nothing  -> pure Nothing
+    modifyMVar (appState ^. #bucketIndex) $ \idx -> 
+        case idx ^. #version of 
+            Just _  -> pure (idx, Nothing)
+            Nothing -> do 
+                stored <- DB.roTxT database $ \tx ->
+                    DB.getLatestVersion tx >>= \case
+                        Nothing  -> pure Nothing
 
-            Just lastVersion
-                | versionIsOld now' revalidationInterval lastVersion -> do
-                    logInfo logger [i|Last cached version #{lastVersion} is too old to be used, will re-run validation.|]
-                    pure Nothing
+                        Just lastVersion
+                            | versionIsOld now' revalidationInterval lastVersion -> do
+                                logInfo logger [i|Last cached version #{lastVersion} is too old to be used, will re-run validation.|]
+                                pure Nothing
 
-                | otherwise -> do
-                    (payloads, elapsed) <- timedMS $ do
-                        -- SLURM is stored by the main process after the validation 
-                        -- worker has saved the version, so if the main process died in 
-                        -- between, there's none for this version. The files are what 
-                        -- counts anyway, so read them rather than serve unfiltered payloads.
-                        slurm <- DB.getSlurm tx lastVersion >>= \case
-                                    Just stored -> pure $ Just stored
-                                    Nothing     -> snd <$> reReadSlurm appContext
-                        payloads <- DB.getRtrPayloads tx lastVersion
-                        for_ payloads $ \payloads' -> do 
-                            slurmedPayloads <- atomically $ completeVersion appState lastVersion payloads' slurm                            
-                            when (config ^. #withValidityApi) $                                
-                                -- do it in a separate thread to speed up the startup
-                                forkLogged logger [i|Exception in updating prefix index for #{lastVersion}|]
-                                    $ atomically $ updatePrefixIndex appState slurmedPayloads
-                        pure payloads
-                    for_ payloads $ \p -> do 
-                        let vrps = p ^. #vrps
+                            | otherwise -> do
+                                -- SLURM is stored by the main process after the validation 
+                                -- worker has saved the version, so if the main process died in 
+                                -- between, there's none for this version. The files are what 
+                                -- counts anyway, so read them rather than serve unfiltered payloads.
+                                slurm <- DB.getSlurm tx lastVersion >>= \case
+                                            Just stored -> pure $ Just stored
+                                            Nothing     -> snd <$> reReadSlurm appContext
+                                (buckets, elapsed) <- timedMS $ DB.getBucketChangesSince tx Nothing
+                                pure $ Just (lastVersion, slurm, buckets, elapsed)
+
+                case stored of 
+                    Just (lastVersion, slurm, Just buckets, elapsed) -> do
+                        let idx' = loadBucketIndex (buckets ^. #upTo) [ (k, p, s) | (k, _, p, s) <- buckets ^. #changed ]
+                        let payloads = rtrPayloadsOf idx'
+                        slurmedPayloads <- atomically $ completeVersion appState lastVersion payloads slurm
+                        when (config ^. #withValidityApi) $                                
+                            -- do it in a separate thread to speed up the startup
+                            forkLogged logger [i|Exception in updating prefix index for #{lastVersion}|]
+                                $ atomically $ updatePrefixIndex appState slurmedPayloads
+                        let vrpCount    = estimateVrpCount $ payloads ^. #vrps
+                            bucketCount = length $ buckets ^. #changed
                         logInfo logger $ [i|Last cached version #{lastVersion} used to initialise |] <>
-                                         [i|current state (#{estimateVrpCount vrps} VRPs), took #{elapsed}ms.|]
-                    pure $ Just lastVersion
+                                         [i|current state (#{vrpCount} VRPs), #{bucketCount} buckets read in #{elapsed}ms.|]
+                        pure (idx', Just lastVersion)
+                    _ -> 
+                        pure (idx, Nothing)
+
+
+-- | Bring the bucket index up to the last version that wrote buckets (C2), with 
+-- what changed after the version it has. It's all read again if it has none, 
+-- or if what changed after it is pruned already. Gives the TAs that changed.
+catchUpBucketIndex :: AppContext -> IO (BucketIndex, Set.Set TaName)
+catchUpBucketIndex AppContext {..} =
+    modifyMVar (appState ^. #bucketIndex) $ \idx -> do
+        changes <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx (idx ^. #version)
+        r <- case changes of 
+            Just c -> 
+                pure $ applyBucketChanges (c ^. #upTo) (rtrRows c) (c ^. #deleted) (c ^. #replaced) idx
+            Nothing -> do
+                let indexVersion = idx ^. #version
+                logInfo logger [i|The bucket index of version #{indexVersion} is older than the oldest version kept, reading all buckets.|]
+                everything <- DB.roTxT database $ \tx -> DB.getBucketChangesSince tx Nothing
+                let idx' = maybe emptyBucketIndex (\c -> loadBucketIndex (c ^. #upTo) (rtrRows c)) everything
+                pure (idx', Map.keysSet (idx ^. #buckets) <> Map.keysSet (idx' ^. #buckets))
+        pure (fst r, r)
+  where
+    rtrRows c = [ (k, p, s) | (k, _, p, s) <- c ^. #changed ]
+
+-- | Whether a TA has more objects or repositories than a run of all of it 
+-- would go through, see `validateCa` in TopDown
+overTaLimits :: ValidationConfig -> BucketSummary -> TaValidationResult -> Bool
+overTaLimits validationConfig summary r = 
+    getSum (summary ^. #objectCount) > validationConfig ^. #maxTotalTreeSize
+    || repositoryCount (r ^. #discoveredRepositories) > validationConfig ^. #maxTaRepositories
+
+-- | What a TA found: what's in its buckets and what the worker found outside them
+withBuckets :: BucketSummary -> TaValidationResult -> TaValidationResult
+withBuckets summary r = TaValidationResult {
+        discoveredRepositories = r ^. #discoveredRepositories <> summary ^. #fetcheables,
+        rsyncPublicationPoints = r ^. #rsyncPublicationPoints <> summary ^. #rsyncPublicationPoints,
+        earliestValidityChange = r ^. #earliestValidityChange <> summary ^. #nextChange,
+        pendingCas             = r ^. #pendingCas + getSum (summary ^. #pendingCas),
+        validatedWhole         = r ^. #validatedWhole,
+        unaskedBuckets         = r ^. #unaskedBuckets
+    }
+
+-- | What RTR serves, from the buckets of all the TAs
+rtrPayloadsOf :: BucketIndex -> RtrPayloads
+rtrPayloadsOf idx = mkRtrPayloads
+    (toPerTA [ (ta, b ^. #vrps) | (ta, b) <- Map.toList perTa ])
+    (foldMap (^. #bgpSec) perTa)
+    (foldMap (^. #aspas) perTa)
+  where
+    perTa = idx ^. #perTa
+
+-- | The unique VRP counts, per TA and over all of them, for the common metrics
+-- of a version. The main process has all the VRPs, the validation worker only
+-- the ones of the TAs it validates. The unique VRPs of all the TAs are what RTR
+-- serves, and the index counts the ones of every TA when it changes.
+--
+-- The unique VRPs are kept in the payloads of the version for RTR and the
+-- validity API, counting them there computes them once. Without either,
+-- they're counted apart and dropped: kept, they'd take as much memory as all
+-- the VRPs of the TAs, for nothing.
+uniqueVrpCountsState :: Config -> BucketIndex -> RtrPayloads -> IO ValidationState
+uniqueVrpCountsState config idx rtrPayloads = do
+    let unique | isJust (config ^. #rtrConfig) || config ^. #withValidityApi = rtrPayloads ^. #uniqueVrps
+               | otherwise = toUniqueVrps $ allTAs $ rtrPayloads ^. #vrps
+    total <- evaluate $ countUniqueVrps unique
+    pure $ mempty & typed @Metrics . #vrpCounts .~ VrpCounts {
+                totalUnique = Count (fromIntegral total),
+                perTaUnique = MonoidalMap.fromList 
+                    [ (ta, Count (fromIntegral n)) | (ta, n) <- Map.toList $ idx ^. #uniqueCounts ]
+            }
 
 
 killWorkers :: AppContext -> [WorkerInfo] -> IO ()

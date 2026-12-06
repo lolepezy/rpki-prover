@@ -297,10 +297,10 @@ toValidationMessage = \case
           [i|Next update time is not set.|]
 
       NextUpdateTimeIsInThePast {..} -> 
-          [i|Next update time #{nextUpdateTime} is in the past (current time is #{now}).|]
+          [i|Next update time #{nextUpdateTime} is in the past.|]
 
       ThisUpdateTimeIsInTheFuture {..} -> 
-          [i|This update time #{thisUpdateTime} is in the future (current time is #{now}).|]
+          [i|This update time #{thisUpdateTime} is in the future.|]
 
       NextUpdateTimeBeforeThisUpdateTime {..} -> 
           [i|Next update time #{nextUpdateTime} is before this update time #{thisUpdateTime}.|]

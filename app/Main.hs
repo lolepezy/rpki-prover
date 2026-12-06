@@ -204,7 +204,7 @@ executeWorkerProcess = do
                                 ValidationParams {..} -> 
                                     exec resultHandler $ do 
                                         (vs, discoveredRepositories) <- 
-                                            runValidation appContext worldVersion talsToValidate allTaNames
+                                            runValidation appContext worldVersion talsToValidate requests
                                         pure $ Right $ ValidationResult vs discoveredRepositories
 
                                 CacheCleanupParams {..} -> 
@@ -310,7 +310,9 @@ runHttpApi appContext sockets = do
     let httpApiConfig = appContext ^. typed @Config . typed @HttpApiConfig
     slots <- atomically $ newTSem $ fromIntegral $ httpApiConfig ^. #maxConcurrentRequests
     let app = limitRequests slots $ httpServer appContext
-    mapConcurrently_ (\sock -> Warp.runSettingsSocket Warp.defaultSettings sock app) sockets
+    -- The main page is rendered for every version as it's published
+    withAsync (refreshMainPage appContext) $ \_ ->
+        mapConcurrently_ (\sock -> Warp.runSettingsSocket Warp.defaultSettings sock app) sockets
   where
     -- Warp has no connection limit of its own, so limit the number of requests
     -- being served at the same time and answer the rest with 503. Idle keep-alive
@@ -709,6 +711,7 @@ data CLIOptions = CLIOptions {
         fetcherCount             :: Maybe Natural,
         resetCache               :: Bool,
         revalidationInterval     :: Maybe Int64,
+        wholeValidationInterval  :: Maybe Int64,
         cacheLifetimeHours       :: Maybe Int64,
         rrdpRefreshInterval      :: Maybe Int64,
         rsyncRefreshInterval     :: Maybe Int64,
@@ -756,6 +759,7 @@ data CLIOptions = CLIOptions {
         maxFetchDiskReadMb       :: Maybe Int,
         maxFetchDiskWriteMb      :: Maybe Int,
         noIncrementalValidation  :: Bool,
+        noPartialValidation      :: Bool,
         showHiddenConfig         :: Bool,
         withValidityApi          :: Bool,
         withGhcMetrics           :: Bool,
@@ -839,9 +843,16 @@ cliOptionsParser = CLIOptions
     <*> optional (option auto
             (  long "revalidation-interval"
             <> metavar "SECONDS"
-            <> help ("Every TA is validated at least this often, in seconds (default: " <> show defRevalidation <> "). "
+            <> help ("Every TA is validated at least this often, in seconds (default: " <> show defRevalidation <> "), "
+                  <> "if partial validation is off; otherwise see --whole-validation-interval. "
                   <> "Validation traverses the RPKI tree of a TA and gathers payloads (VRPs, ASPAs, BGPSec certificates). "
                   <> "Revalidations are also triggered by repository updates and object expirations.")))
+    <*> optional (option auto
+            (  long "whole-validation-interval"
+            <> metavar "SECONDS"
+            <> help ("With partial validation, every TA is validated whole at least this often, in seconds "
+                  <> "(default: " <> show defWholeValidation <> "). The validations in between, after fetches "
+                  <> "and when objects expire or become valid, are of the CAs that changed.")))
     <*> optional (option auto
             (  long "cache-lifetime-hours"
             <> metavar "HOURS"
@@ -1065,6 +1076,11 @@ cliOptionsParser = CLIOptions
                   <> "caching any validation results, so the whole hierarchy of objects is validated each time."
                   <> "Incremental validation is enabled by default."))
     <*> switch
+            (  long "no-partial-validation"
+            <> help ("Validate the whole of a TA every time. By default, a validation after a fetch "
+                  <> "or after objects expire or become valid is of the CAs that changed, and every TA "
+                  <> "is validated whole at least every --whole-validation-interval."))
+    <*> switch
             (  long "show-hidden-config"
             <> help ("Show all configuration values in the /api/system HTTP API call. "
                   <> "May expose local filesystem paths. Default: false."))
@@ -1085,6 +1101,7 @@ cliOptionsParser = CLIOptions
     rtrCfg = defaultRtrConfig
     defCpuCount               = cfg ^. #parallelism . #cpuCount
     Seconds defRevalidation   = cfg ^. #validationConfig . #revalidationInterval
+    Seconds defWholeValidation = cfg ^. #validationConfig . #wholeValidationInterval
     Seconds defCacheLifetime  = cfg ^. #longLivedCacheLifeTime
     defCacheLifetimeHours     = defCacheLifetime `div` 3600
     Seconds defRrdpRefresh    = cfg ^. #rrdpConf . #repositoryRefreshInterval
@@ -1142,12 +1159,14 @@ applyCliToConfig baseConfig CLIOptions{..} apiSecured =
         & maybeSet (#erikConf . #relayParallelism) erikRelayParallelism
         & maybeSet (#erikConf . #downloadTimeout) (Seconds <$> erikDownloadTimeout)
         & maybeSet (#validationConfig . #revalidationInterval) (Seconds <$> revalidationInterval)
+        & maybeSet (#validationConfig . #wholeValidationInterval) (Seconds <$> wholeValidationInterval)
         & maybeSet (#rrdpConf . #repositoryRefreshInterval) (Seconds <$> rrdpRefreshInterval)
         & maybeSet (#rsyncConf . #repositoryRefreshInterval) (Seconds <$> rsyncRefreshInterval)
         & #validationConfig . #manifestProcessing .~
                 (if strictManifestValidation then RFC6486_Strict else RFC9286)
         & #validationConfig . #validationAlgorithm .~
                 (if noIncrementalValidation then FullEveryIteration else Incremental)
+        & #validationConfig . #partialValidation .~ not noPartialValidation
         & #validationConfig . #validationRFC .~
                 (if allowOverclaiming then ReconsideredRFC else StrictRFC)
         & maybeSet (#systemConfig . #validationWorkerLimits . #workerTimeout) (Seconds <$> topDownTimeout)

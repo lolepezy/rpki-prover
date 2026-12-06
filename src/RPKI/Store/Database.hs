@@ -21,7 +21,7 @@ module RPKI.Store.Database (
     getMultiLocationShortcutChildren,
     getByUri, getKeysByUri,
     getObjectByKey, getLocatedByKey,
-    getLocationsByKey, getHashByKey,
+    getLocationsByKey, getPickedLocations, getHashByKey,
     saveObject, saveStorableObject, prepareObject, prepareLifecycle, insertPreparedObject,
     getObjectMeta, linkObjectToUrl,
     hashExists, existingHashes, manifestObjectsStored, storedByFetch, getObjectsByHashes,
@@ -39,9 +39,16 @@ module RPKI.Store.Database (
     saveTaValidations, getTaValidations,
     versionsBackwards, previousVersion, getLatestVersion,
     getValidationsPerTA, getMetricsPerTA, getCommonMetrics, getCommonValidations,
+    getBucketIssuesAt, getBucketMetricsAt,
     getValidationOutcomes,
     getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps, getSpls,
     saveValidationVersion, deleteValidationVersion,
+    BucketBase(..), BucketWrites(..), SavedBuckets(..),
+    getCurrentBuckets, prepareBucketWrites, saveBuckets,
+    issuersOfSki, getCaShortcutByKey, getChangeLogHead, getObjectChanges,
+    getStoredBuckets, getStoredChildren, getRootBucket, getDueBuckets,
+    BucketContent (..), bucketContent, getBucketContents,
+    BucketChanges(..), getBucketHashesAt, getBucketChangesSince, deleteClosedBuckets,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
     getPublicationPoints, getRepository,
@@ -117,8 +124,9 @@ import           RPKI.Store.SQLite            (Tx(..), SqliteDB(..), TxMode(..),
 import qualified RPKI.Store.SQLite            as SQLite
 import           RPKI.Store.Types
 import           RPKI.Validation.Types
+import           RPKI.Validation.TopDown.Bucket
 
-import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest)
+import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest, revokedSerialsDigest)
 import           RPKI.AppMonad
 import           RPKI.AppState
 import           RPKI.AppTypes
@@ -162,7 +170,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 76
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -181,6 +189,7 @@ data MftShortcutMeta = MftShortcutMeta
     , manifestNumber :: Serial
     , crlShortcut    :: CrlShortcut
     , hasIssues      :: Bool
+    , contentDigest  :: Hash
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -365,6 +374,24 @@ getLocationsByKey (Tx conn) k = liftIO $ do
         [] -> Nothing
         us -> Locations <$> toNESet us
 
+-- | The location that 'pickLocation' picks for each of many objects. One 
+-- query for every object, and the set of its locations, are what take most 
+-- of the time for hundreds of thousands of them, so they're read in batches
+-- and only the picked one is kept.
+getPickedLocations :: MonadIO m => Tx mode -> [ObjectKey] -> m (Map.Map ObjectKey RpkiURL)
+getPickedLocations (Tx conn) keys = liftIO $
+    foldM pickIn mempty (inClauseBatches keys)
+  where
+    pickIn picked (placeholders, params) = do
+        rows <- queryNamed conn
+            (fromString $ Text.unpack $
+                "SELECT ou.object_key, u.url FROM object_urls ou JOIN urls u USING(url_key) \
+                \WHERE ou.object_key IN (" <> placeholders <> ")")
+            params
+        pure $! List.foldl' (\m (k, url) -> Map.insertWith earlier k (deserialiseField url) m) picked rows
+
+    earlier new old = if rrdpFirst new old == LT then new else old
+
 saveObject :: MonadIO m
            => Tx 'RW
            -> RpkiObjectLifecycle
@@ -399,6 +426,13 @@ prepareObject StorableObject { object = Compressed lifecycle, storable = Storabl
                         in (\aki_ -> ManifestIndex aki_ mftNumber thisTime nextTime
                                         (manifestContentDigest content)) <$> getAKI mft
                     _                            -> Nothing
+    change = case lifecycle of
+        WellStructuredRO ro -> (`ObjectChange` digestOf ro) <$> getAKI ro
+        OriginalRO {}       -> Nothing
+    digestOf = \case
+        MftRO mft -> ManifestDigest $ manifestContentDigest $ mft ^. #content
+        CrlRO crl -> CrlDigest $ revokedSerialsDigest $ crl ^. #signCrl . #revokedSerials
+        _         -> AnyChange
 
 
 -- | 'prepareObject' for an object that was just parsed, evaluated in full, so that 
@@ -426,6 +460,7 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
                      WHERE object_key = ?|]
                 (typ, payload, wv, objectKey)
             saveIndexes objectKey
+            logChange
             pure objectKey
 
         ((objectKey, _) : _, _) -> pure objectKey
@@ -437,9 +472,19 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
                 (hash, typ, payload, original, wv)
 
             saveIndexes objectKey
+            logChange
             pure objectKey
   where
     typ = show objectType
+
+    -- Decision 6: in the transaction of the fetch, so that a validation that
+    -- read the log before the fetch committed sees it next time
+    logChange = forM_ change $ \ObjectChange {..} -> do
+        let (kind, digestBlob) = case digest of
+                AnyChange        -> (0 :: Int, Nothing)
+                ManifestDigest d -> (1, Just d)
+                CrlDigest d      -> (2, Just d)
+        execute conn "INSERT INTO object_changes (aki, kind, digest) VALUES (?, ?, ?)" (aki, kind, digestBlob)
 
     saveIndexes objectKey =
         case indexEntry of
@@ -996,15 +1041,25 @@ getLatestPerTA (Tx conn) column version = liftIO $
         (latestOutcomeQuery EveryActiveTA [column])
         [":version" := version]
 
--- | Same as `getLatestPerTA`, with the per-TA values merged into one.
-getLatestAcrossTAs :: (MonadIO m, AsStorable a, Monoid a) => Tx mode -> Text -> WorldVersion -> m a
-getLatestAcrossTAs tx column version = allTAs <$> getLatestPerTA tx column version
 
+-- | The rows of the TAs have what isn't in a bucket (R5), a TA is that and
+-- what its buckets of the version have (R6)
 getValidationsPerTA :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Validations)
-getValidationsPerTA tx = getLatestPerTA tx "validations"
+getValidationsPerTA tx version = (<>) <$> getLatestPerTA tx "validations" version <*> getBucketIssuesAt tx version
 
 getMetricsPerTA :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Metrics)
-getMetricsPerTA tx = getLatestPerTA tx "metrics"
+getMetricsPerTA tx version = (<>) <$> getLatestPerTA tx "metrics" version <*> getBucketMetricsAt tx version
+
+-- | What the buckets of a version have of the issues of the TAs
+getBucketIssuesAt :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Validations)
+getBucketIssuesAt (Tx conn) version = liftIO $ do
+    rows <- bucketPayloadsAt conn "state" Nothing version
+    pure $ PerTA $ MonoidalMap.fromListWith (<>) [ (ta, vs ^. typed @Validations) | (ta, vs :: ValidationState) <- rows ]
+
+-- | What the buckets of a version have of the metrics of the TAs
+getBucketMetricsAt :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Metrics)
+getBucketMetricsAt (Tx conn) version = liftIO $
+    PerTA . MonoidalMap.fromListWith (<>) <$> bucketPayloadsAt conn "metrics" Nothing version
 
 getCommonMetrics :: MonadIO m => Tx mode -> WorldVersion -> m Metrics
 getCommonMetrics tx = getLatestCommon tx "metrics"
@@ -1041,72 +1096,460 @@ getValidationOutcomes (Tx conn) version = liftIO $ do
             [ (TaName taName, (deserialiseCompressed v, deserialiseCompressed m))
             | (taName, v, m) <- perTaRows
             ]
-    pure (commonV, commonM, perTa)
+    -- R6: and what the buckets of the TAs have
+    issues  <- getBucketIssuesAt (Tx conn) version
+    metrics <- getBucketMetricsAt (Tx conn) version
+    pure (commonV, commonM, perTa <> fmap (, mempty) issues <> fmap (mempty, ) metrics)
+
+-- Payloads are in the buckets of the CAs (§3.5): the ones of a version are the
+-- rows with valid_from <= V AND (valid_to IS NULL OR valid_to > V).
 
 getVrps :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Vrps)
 getVrps tx version = fmap toVrps <$> getRoas tx version
 
 getVrpsForTA :: MonadIO m => Tx mode -> WorldVersion -> TaName -> m Vrps
-getVrpsForTA (Tx conn) version taName = liftIO $ do
-    rows <- queryNamed conn
-        (latestOutcomeQuery OneActiveTA ["roas"])
-        [":ta_name" := unTaName taName, ":version" := version]
-    pure $ toVrps $ maybe mempty (deserialiseCompressed . fromOnly) (listToMaybe rows)
+getVrpsForTA (Tx conn) version taName = liftIO $
+    toVrps . mergedRoas . map snd <$> bucketPayloadsAt conn "roas" (Just taName) version
 
 getRoas :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA Roas)
-getRoas tx = getLatestPerTA tx "roas"
+getRoas (Tx conn) version = liftIO $ do
+    rows <- bucketPayloadsAt conn "roas" Nothing version
+    pure $ toPerTA $ Map.toList $ Map.map mergedRoas $
+        Map.fromListWith (<>) [ (taName, [roas]) | (taName, roas) <- rows ]
 
 getAspas :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set Aspa))
-getAspas tx version = Just <$> getLatestAcrossTAs tx "aspa" version
+getAspas (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "aspas" Nothing version
 
 getGbrs :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set (T2 Hash Gbr)))
-getGbrs tx version = Just <$> getLatestAcrossTAs tx "gbrs" version
+getGbrs (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "gbrs" Nothing version
 
 getBgps :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set BGPSecPayload))
-getBgps tx version = Just <$> getLatestAcrossTAs tx "bgps" version
+getBgps (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "bgps" Nothing version
 
 getSpls :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set SplN))
-getSpls tx version = Just <$> getLatestAcrossTAs tx "spls" version
+getSpls (Tx conn) version = liftIO $ Just . mconcat . map snd <$> bucketPayloadsAt conn "spls" Nothing version
 
+-- | A payload column of the buckets of a version, of the active TAs or of one of them
+-- 
+-- The partial index of the column has the buckets that have it: without 
+-- statistics the planner would rather go through the primary key by TA, so 
+-- it's named.
+bucketPayloadsAt :: AsStorable a => SQLite.CachedConn -> Text -> Maybe TaName -> WorldVersion -> IO [(TaName, a)]
+bucketPayloadsAt conn column taName version = do
+    rows <- queryNamed conn
+        (fromString $ Text.unpack $ Text.unlines $
+            [ "SELECT b.ta_name, b." <> column <> " FROM ca_buckets b INDEXED BY ca_buckets_" <> column
+            , "WHERE b.valid_from <= :version AND (b.valid_to IS NULL OR b.valid_to > :version)"
+            , "  AND b." <> column <> " IS NOT NULL"
+            , "  AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)"
+            ] <> [ "  AND b.ta_name = :ta_name" | Just _ <- [taName] ])
+        ([":version" := version] <> [ ":ta_name" := unTaName t | Just t <- [taName] ])
+    pure [ (TaName ta, deserialiseCompressed bs) | (ta, bs) <- rows ]
+
+-- | The validations and metrics of a version. Its payloads are in buckets.
 saveValidationVersion :: MonadIO m
                       => Tx 'RW
                       -> WorldVersion
-                      -> PerTA (Payloads, ValidationState)
+                      -> PerTA ValidationState
                       -> ValidationState
                       -> m ()
 saveValidationVersion (Tx conn) validatedBy results commonVS =
     liftIO $ do
     execute conn "DELETE FROM validation_outcomes WHERE version = ?" (Only validatedBy)
 
-    execute conn
-        [sql|
-            INSERT OR REPLACE INTO validation_outcomes
-                (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-            VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
-        |]
-        ( Nothing :: Maybe Text
-        , validatedBy
-        , Just $ serialiseCompressed (commonVS ^. typed @Validations)
-        , Just $ serialiseCompressed (commonVS ^. typed @Metrics)
-        )
-
-    forM_ (perTA results) $ \(taName, (Payloads{..}, vs)) ->
+    forM_ ((Nothing, commonVS) : [ (Just taName, vs) | (taName, vs) <- perTA results ]) $ \(taName, vs) ->
         execute conn
             [sql|
                 INSERT OR REPLACE INTO validation_outcomes
-                    (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (ta_name, version, validations, metrics)
+                VALUES (?, ?, ?, ?)
             |]
-            ( Just $ unTaName taName
+            ( unTaName <$> taName
             , validatedBy
             , Just $ serialiseCompressed (vs ^. typed @Validations)
             , Just $ serialiseCompressed (vs ^. typed @Metrics)
-            , Just $ serialiseCompressed roas
-            , Just $ serialiseCompressed spls
-            , Just $ serialiseCompressed aspas
-            , Just $ serialiseCompressed bgpCerts
-            , Just $ serialiseCompressed gbrs
             )
+
+-- ---------------------------------------------------------------------------
+-- CA buckets, see RPKI.Validation.TopDown.Bucket and PER-CA-REVALIDATION.md §3.5
+-- ---------------------------------------------------------------------------
+
+-- | The current buckets of a TA, as a run reads them at its start, so that 
+-- it writes only what it changes.
+data BucketBase = BucketBase {
+        -- | The last version that wrote the buckets of the TA, its head (C3)
+        headVersion :: Maybe WorldVersion,
+        -- | The changes in the log up to here are in the buckets (decision 6)
+        seenSeq     :: Int64,
+        buckets     :: Map.Map SKI StoredBucket,
+        -- | The certificates waiting for keys that others have (§3.3)
+        claimants   :: Set.Set Claimant
+    }
+    deriving stock (Show, Eq, Generic)
+
+-- | What a run writes for a TA, worked out against its base
+data BucketWrites = BucketWrites {
+        base    :: Maybe WorldVersion,
+        -- | New buckets and the ones with different content
+        changed :: [CaBucket],
+        -- | Buckets that are gone: the ones a run of the whole TA didn't produce,
+        -- or the ones a partial run found gone
+        deleted :: [SKI],
+        -- | All the claimants of the TA after the run
+        claimants :: Set.Set Claimant,
+        -- | The changes in the log up to here are in the buckets after the run
+        seenSeq   :: Int64
+    }
+    deriving stock (Show, Eq, Generic)
+
+data SavedBuckets = SavedBuckets {
+        written :: Int,
+        closed  :: Int,
+        -- | TAs whose buckets someone else wrote since the run read them (C3)
+        refused :: [TaName]
+    }
+    deriving stock (Show, Eq, Generic)
+
+instance Semigroup SavedBuckets where
+    SavedBuckets w1 c1 r1 <> SavedBuckets w2 c2 r2 = SavedBuckets (w1 + w2) (c1 + c2) (r1 <> r2)
+
+instance Monoid SavedBuckets where
+    mempty = SavedBuckets 0 0 []
+
+-- | The current buckets of the TAs, read in one transaction, so that they're 
+-- the ones the head wrote. The TAs to validate partially get the details of 
+-- their buckets too.
+getCurrentBuckets :: MonadIO m => Tx mode -> [TaName] -> Set.Set TaName -> m (Map.Map TaName BucketBase)
+getCurrentBuckets (Tx conn) taNames partially = liftIO $
+    fmap Map.fromList $ forM taNames $ \taName@(TaName ta) -> do
+        heads <- query conn "SELECT version, seen_seq FROM ta_sync WHERE ta_name = ?" (Only ta)
+        -- A partial run reads the buckets it needs when it needs them
+        buckets <- if taName `Set.member` partially
+            then pure []
+            else do
+                rows <- query conn
+                    [sql|
+                        SELECT ski, cert_key, parent_ski, content_hash, next_change, 
+                               mft_key, crl_key, mft_digest, crl_digest, state IS NOT NULL
+                        FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL
+                    |] (Only ta)
+                pure [ (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange) 
+                                (manifestOf mftKey crlKey mftDigest crlDigest) hasIssues Nothing)
+                     | ((ski, certKey, parentSki, hash, nextChange) 
+                            :. (mftKey, crlKey, mftDigest, crlDigest, hasIssues)) <- rows ]
+        claimants <- query conn 
+            "SELECT ski, cert_key, parent_ski FROM ca_claimants WHERE ta_name = ?" (Only ta)
+        pure (taName, BucketBase (fst <$> listToMaybe heads) (maybe 0 snd $ listToMaybe heads) (Map.fromList buckets) 
+                        (Set.fromList [ Claimant ski certKey parentSki | (ski, certKey, parentSki) <- claimants ]))
+
+nextChangeOf :: Int64 -> EarliestValidityChange
+nextChangeOf = EarliestValidityChange . Instant
+
+manifestOf :: Maybe ObjectKey -> Maybe ObjectKey -> Maybe Hash -> Maybe Hash -> Maybe BucketManifest
+manifestOf mftKey crlKey mftDigest crlDigest =
+    BucketManifest <$> mftKey <*> crlKey <*> mftDigest <*> crlDigest
+
+-- | What a partial run reads of a bucket, the entry is decoded when it's used
+storedBucketColumns :: Query
+storedBucketColumns =
+    "SELECT ski, cert_key, parent_ski, content_hash, next_change, mft_key, crl_key, mft_digest, crl_digest, \
+    \state IS NOT NULL, entry FROM ca_buckets WHERE ta_name = ? AND valid_to IS NULL "
+
+storedBucketRow :: (SKI, ObjectKey, Maybe SKI, Hash, Int64)
+                :. (Maybe ObjectKey, Maybe ObjectKey, Maybe Hash, Maybe Hash, Bool, BS.ByteString)
+                -> (SKI, StoredBucket)
+storedBucketRow ((ski, certKey, parentSki, hash, nextChange) :. (mftKey, crlKey, mftDigest, crlDigest, hasIssues, entry)) =
+    (ski, StoredBucket certKey parentSki hash (nextChangeOf nextChange)
+            (manifestOf mftKey crlKey mftDigest crlDigest) hasIssues $ Just $ BucketDetails (deserialiseCompressed entry))
+
+-- | The current buckets of a TA with these keys (§3.4, step 1)
+getStoredBuckets :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI StoredBucket)
+getStoredBuckets (Tx conn) (TaName ta) skis = liftIO $
+    fmap (Map.fromList . concat) $ forM skis $ \ski ->
+        map storedBucketRow <$> query conn (storedBucketColumns <> "AND ski = ?") (ta, ski)
+
+-- | The current buckets of a TA under a CA
+getStoredChildren :: MonadIO m => Tx mode -> TaName -> SKI -> m (Map.Map SKI StoredBucket)
+getStoredChildren (Tx conn) (TaName ta) parent = liftIO $
+    Map.fromList . map storedBucketRow <$> query conn (storedBucketColumns <> "AND parent_ski = ?") (ta, parent)
+
+-- | The current bucket of the TA certificate of a TA
+getRootBucket :: MonadIO m => Tx mode -> TaName -> m (Maybe (SKI, StoredBucket))
+getRootBucket (Tx conn) (TaName ta) = liftIO $
+    listToMaybe . map storedBucketRow <$> query conn (storedBucketColumns <> "AND parent_ski IS NULL") (Only ta)
+
+-- | The current buckets of a TA that change by then (decision 6)
+getDueBuckets :: MonadIO m => Tx mode -> TaName -> Instant -> m (Set.Set SKI)
+getDueBuckets (Tx conn) (TaName ta) (Instant now) = liftIO $
+    Set.fromList . map fromOnly <$> query conn
+        "SELECT ski FROM ca_buckets WHERE valid_to IS NULL AND next_change <= ? AND ta_name = ?" (now, ta)
+
+-- | The keys whose CAs issued certificates with this SKI. A key without a 
+-- bucket is under one of them, if it's anywhere (§3.4, step 2).
+issuersOfSki :: MonadIO m => Tx mode -> SKI -> m [SKI]
+issuersOfSki (Tx conn) ski = liftIO $
+    map (\(Only (AKI ki)) -> SKI ki) <$> 
+        query conn "SELECT DISTINCT aki FROM certificates WHERE ski = ? AND aki IS NOT NULL" (Only ski)
+
+-- | The shortcut of a CA certificate, if it's a valid one
+getCaShortcutByKey :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe CaShortcut)
+getCaShortcutByKey (Tx conn) key = liftIO $ do
+    rows <- query conn "SELECT data FROM shortcuts WHERE object_key = ?" (Only key)
+    pure $! case deserialiseCompressed . fromOnly <$> listToMaybe rows of
+        Just (CaChild caShortcut _) -> Just caShortcut
+        _                           -> Nothing
+
+-- | The last change in the log, 0 if there's none yet
+getChangeLogHead :: MonadIO m => Tx mode -> m Int64
+getChangeLogHead (Tx conn) = liftIO $
+    maybe 0 fromOnly . listToMaybe <$> 
+        query_ conn "SELECT seq FROM sqlite_sequence WHERE name = 'object_changes'"
+
+-- | The changes after one and up to another
+getObjectChanges :: MonadIO m => Tx mode -> Int64 -> Int64 -> m [(Int64, ObjectChange)]
+getObjectChanges (Tx conn) after upTo = liftIO $ do
+    rows <- query conn 
+        "SELECT seq, aki, kind, digest FROM object_changes WHERE seq > ? AND seq <= ? ORDER BY seq" 
+        (after, upTo)
+    pure [ (seq_, ObjectChange aki $ changeDigest kind digest) | (seq_, aki, kind, digest) <- rows ]
+  where
+    changeDigest :: Int -> Maybe Hash -> ChangeDigest
+    changeDigest kind = \case
+        Just d | kind == 1 -> ManifestDigest d
+               | kind == 2 -> CrlDigest d
+        _                  -> AnyChange
+
+-- | Done before the write transaction. An unchanged bucket isn't written (§3.5).
+prepareBucketWrites :: Map.Map TaName BucketBase 
+                    -- | How far the change log is in the buckets after the run, 
+                    -- for the TAs that aren't here it's where it was
+                    -> Map.Map TaName Int64
+                    -> Map.Map TaName (TaBuckets, Set.Set Claimant) 
+                    -> Map.Map TaName BucketWrites
+prepareBucketWrites bases seen = Map.mapWithKey $ \taName (taBuckets, newClaimants) -> let
+        BucketBase {..} = Map.findWithDefault (BucketBase Nothing 0 mempty mempty) taName bases
+        newSeen = Map.findWithDefault seenSeq taName seen
+        changedOf = filter $ \b -> 
+            fmap (.contentHash) (Map.lookup (b ^. #key . #ski) buckets) /= Just (b ^. #contentHash)
+    in case taBuckets of 
+        AllBuckets produced -> let 
+                producedKeys = Set.fromList [ b ^. #key . #ski | b <- produced ]
+            in BucketWrites headVersion (changedOf produced) 
+                    (filter (`Set.notMember` producedKeys) $ Map.keys buckets)
+                    newClaimants newSeen
+        SomeBuckets validated gone storedHashes -> 
+            BucketWrites headVersion 
+                (filter (\b -> Map.lookup (b ^. #key . #ski) storedHashes /= Just (b ^. #contentHash)) validated) 
+                (Set.toList gone)
+                newClaimants newSeen
+
+-- | Write the buckets of a version, in the transaction that saves the version.
+--
+-- C3: the writes of a TA were worked out against its buckets as they were when
+-- the run started. If another run wrote them since, or the version isn't newer 
+-- than the one that did, the TA is left out.
+saveBuckets :: MonadIO m => Tx 'RW -> WorldVersion -> Map.Map TaName BucketWrites -> m SavedBuckets
+saveBuckets (Tx conn) version writes = liftIO $ do
+  saved <- fmap mconcat $ forM (Map.toList writes) $ \(taName@(TaName ta), BucketWrites {..}) -> do
+        headVersion <- fmap fromOnly . listToMaybe <$>
+                        query conn "SELECT version FROM ta_sync WHERE ta_name = ?" (Only ta)
+        if headVersion /= base || maybe False (>= version) headVersion
+            then pure $ SavedBuckets 0 0 [taName]
+            else do
+                replaced <- forM changed $ \bucket -> do
+                    n <- closeRow ta (bucket ^. #key . #ski)
+                    insert ta bucket
+                    pure n
+                gone <- forM deleted $ closeRow ta
+                execute conn "DELETE FROM ca_claimants WHERE ta_name = ?" (Only ta)
+                forM_ claimants $ \Claimant {..} -> 
+                    execute conn 
+                        "INSERT OR REPLACE INTO ca_claimants (ta_name, ski, cert_key, parent_ski) VALUES (?, ?, ?, ?)" 
+                        (ta, ski, certKey, parentSki)
+                execute conn "INSERT OR REPLACE INTO ta_sync (ta_name, version, seen_seq) VALUES (?, ?, ?)" 
+                    (ta, version, seenSeq)
+                pure $ SavedBuckets (length changed) (sum replaced + sum gone) []
+  -- The log is needed from what the active TA that is the furthest behind has seen
+  execute_ conn 
+    [sql|
+        DELETE FROM object_changes WHERE seq <= (
+            SELECT MIN(s.seen_seq) FROM ta_sync s
+            JOIN trust_anchors t ON t.ta_name = s.ta_name AND t.active = 1)
+    |]
+  pure saved
+  where
+    closeRow ta ski = do
+        execute conn
+            "UPDATE ca_buckets SET valid_to = ? WHERE ta_name = ? AND ski = ? AND valid_to IS NULL"
+            (version, ta, ski)
+        changes conn
+
+    insert ta bucket@CaBucket {..} = do
+        let CaEntry {..} = entry
+        let BucketContent {..} = bucketContent bucket
+        executeNamed conn
+            [sql|
+                INSERT INTO ca_buckets
+                    (ta_name, ski, valid_from, valid_to, parent_ski, cert_key, mft_key, crl_key,
+                     mft_digest, crl_digest, entry, next_change, object_count, content_hash,
+                     roas, aspas, spls, bgps, gbrs, state, metrics, pps)
+                VALUES (:ta_name, :ski, :valid_from, NULL, :parent_ski, :cert_key, :mft_key, :crl_key,
+                        :mft_digest, :crl_digest, :entry, :next_change, :object_count, :content_hash,
+                        :roas, :aspas, :spls, :bgps, :gbrs, :state, :metrics, :pps)
+            |]
+            [ ":ta_name"      := ta
+            , ":ski"          := key ^. #ski
+            , ":valid_from"   := version
+            , ":parent_ski"   := parentSki
+            , ":cert_key"     := certKey
+            , ":mft_key"      := fmap (.mftKey) manifest
+            , ":crl_key"      := fmap (.crlKey) manifest
+            , ":mft_digest"   := fmap (.mftDigest) manifest
+            , ":crl_digest"   := fmap (.crlDigest) manifest
+            , ":entry"        := serialiseCompressed entry
+            , ":next_change"  := let EarliestValidityChange (Instant t) = nextChange in t
+            , ":object_count" := objectCount
+            , ":content_hash" := contentHash
+            , ":roas"         := roasBlob
+            , ":aspas"        := aspasBlob
+            , ":spls"         := splsBlob
+            , ":bgps"         := bgpsBlob
+            , ":gbrs"         := gbrsBlob
+            , ":state"        := stateBlob
+            , ":metrics"      := nonEmptyBlob (state ^. typed @Metrics)
+            , ":pps"          := ppsBlob
+            ]
+
+-- | What a bucket gives, as it's stored: its payloads, issues and publication
+-- points. Buckets with the same differ in how they were built: the manifest 
+-- and CRL, the way the CA was entered, the objects counted, when they change 
+-- next and the metrics.
+data BucketContent = BucketContent {
+        roasBlob  :: Maybe BS.ByteString,
+        aspasBlob :: Maybe BS.ByteString,
+        splsBlob  :: Maybe BS.ByteString,
+        bgpsBlob  :: Maybe BS.ByteString,
+        gbrsBlob  :: Maybe BS.ByteString,
+        stateBlob :: Maybe BS.ByteString,
+        ppsBlob   :: BS.ByteString
+    }
+    deriving stock (Show, Eq, Generic)
+
+bucketContent :: CaBucket -> BucketContent
+bucketContent CaBucket {..} = BucketContent {
+        roasBlob  = nonEmptyBlob $ payloads ^. #roas,
+        aspasBlob = nonEmptyBlob $ payloads ^. #aspas,
+        splsBlob  = nonEmptyBlob $ payloads ^. #spls,
+        bgpsBlob  = nonEmptyBlob $ payloads ^. #bgpCerts,
+        gbrsBlob  = nonEmptyBlob $ payloads ^. #gbrs,
+        stateBlob = nonEmptyBlob $ state & typed @Metrics .~ mempty,
+        ppsBlob   = serialiseCompressed pps
+    }
+
+-- | NULL for nothing, so that a reader of a type reads only the rows that have it
+nonEmptyBlob :: (Eq a, Monoid a, AsStorable a) => a -> Maybe BS.ByteString
+nonEmptyBlob a = if a == mempty then Nothing else Just $ serialiseCompressed a
+
+-- | The content of the current buckets of a TA with these keys
+getBucketContents :: MonadIO m => Tx mode -> TaName -> [SKI] -> m (Map.Map SKI BucketContent)
+getBucketContents (Tx conn) (TaName ta) skis = liftIO $
+    fmap (Map.fromList . concat) $ forM skis $ \ski -> 
+        map (\(roasBlob, aspasBlob, splsBlob, bgpsBlob, gbrsBlob, stateBlob, ppsBlob) -> 
+                (ski, BucketContent {..})) <$> 
+            query conn
+                [sql|
+                    SELECT roas, aspas, spls, bgps, gbrs, state, pps FROM ca_buckets
+                    WHERE ta_name = ? AND ski = ? AND valid_to IS NULL
+                |] (ta, ski)
+
+-- | The buckets of a version, with the version that produced their content
+getBucketHashesAt :: MonadIO m => Tx mode -> WorldVersion -> m (Map.Map BucketKey (T2 WorldVersion Hash))
+getBucketHashesAt (Tx conn) version = liftIO $ do
+    rows <- query conn
+        [sql|
+            SELECT ta_name, ski, valid_from, content_hash FROM ca_buckets
+            WHERE valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
+        |] (version, version)
+    pure $ Map.fromList [ (BucketKey (TaName ta) ski, T2 validFrom hash) | (ta, ski, validFrom, hash) <- rows ]
+
+-- | What changed in the buckets of the active TAs after a version (§3.6, C2).
+data BucketChanges = BucketChanges {
+        -- | Current buckets with content newer than the version, with the 
+        -- payloads that RTR serves (ROAs, ASPAs and BGPsec certificates) and
+        -- what else the main process needs of them
+        changed :: [(BucketKey, Hash, Payloads, BucketSummary)],
+        -- | Buckets deleted after it
+        deleted :: [BucketKey],
+        -- | The summaries that the buckets replaced or deleted after it had then
+        replaced :: [(BucketKey, BucketSummary)],
+        -- | The version all this is up to: the last one that wrote buckets
+        upTo    :: Maybe WorldVersion
+    }
+    deriving stock (Show, Eq, Generic)
+
+-- | All the current buckets if there's no version yet. Nothing if the version
+-- is older than the oldest one kept: the rows that tell what was deleted after
+-- it may be pruned, and everything is to be read again.
+getBucketChangesSince :: MonadIO m => Tx mode -> Maybe WorldVersion -> m (Maybe BucketChanges)
+getBucketChangesSince (Tx conn) since = liftIO $ do
+    oldestKept <- listToMaybe . mapMaybe fromOnly <$>
+                    query_ conn "SELECT MIN(version) FROM validation_outcomes"
+    case since of
+        Just version | maybe False (version <) oldestKept -> pure Nothing
+        _ -> do
+            upTo <- listToMaybe . mapMaybe fromOnly <$> query_ conn "SELECT MAX(version) FROM ta_sync"
+            -- The indexes are named: going by the TA, the planner would go
+            -- through all the buckets of the TA, history too, for a few rows
+            changed <- queryNamed conn
+                [sql|
+                    SELECT b.ta_name, b.ski, b.content_hash, b.roas, b.aspas, b.bgps,
+                           b.pps, b.next_change, b.object_count, b.metrics 
+                    FROM ca_buckets b INDEXED BY ca_buckets_from
+                    WHERE b.valid_to IS NULL AND b.valid_from > :since
+                      AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
+                |] [":since" := fromMaybe (asVersion minBound) since]
+            deleted <- case since of
+                Nothing      -> pure []
+                Just version -> query conn
+                    [sql|
+                        SELECT DISTINCT b.ta_name, b.ski FROM ca_buckets b INDEXED BY ca_buckets_to
+                        WHERE b.valid_to > ?
+                          AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
+                          AND NOT EXISTS (SELECT 1 FROM ca_buckets c
+                                          WHERE c.ta_name = b.ta_name AND c.ski = b.ski AND c.valid_to IS NULL)
+                    |] (Only version)
+            replaced <- case since of
+                Nothing      -> pure []
+                Just version -> query conn
+                    [sql|
+                        SELECT b.ta_name, b.ski, b.pps, b.next_change, b.object_count, b.metrics 
+                        FROM ca_buckets b INDEXED BY ca_buckets_to
+                        WHERE b.valid_to > ? AND b.valid_from <= ?
+                          AND b.ta_name IN (SELECT ta_name FROM trust_anchors WHERE active = 1)
+                    |] (version, version)
+            let summaryOf pps nextChange objectCount metrics = 
+                    bucketSummary (deserialiseCompressed pps) 
+                        (EarliestValidityChange $ Instant nextChange) objectCount
+                        (maybe mempty deserialiseCompressed metrics)
+            let payloads :: Maybe BS.ByteString -> Maybe BS.ByteString -> Maybe BS.ByteString -> Payloads
+                payloads roas aspas bgps = (mempty :: Payloads)
+                    & #roas     .~ maybe mempty deserialiseCompressed roas
+                    & #aspas    .~ maybe mempty deserialiseCompressed aspas
+                    & #bgpCerts .~ maybe mempty deserialiseCompressed bgps
+            pure $ Just BucketChanges {
+                changed = [ (BucketKey (TaName ta) ski, hash, payloads roas aspas bgps, summaryOf pps nextChange objectCount metrics)
+                          | (ta, ski, hash, roas, aspas, bgps, pps, nextChange, objectCount, metrics) <- changed ],
+                replaced = [ (BucketKey (TaName ta) ski, summaryOf pps nextChange objectCount metrics)
+                           | (ta, ski, pps, nextChange, objectCount, metrics) <- replaced ],
+                deleted = [ BucketKey (TaName ta) ski | (ta, ski) <- deleted ],
+                upTo    = upTo
+            }
+
+-- | Delete the bucket rows that no version after `version` needs
+deleteClosedBuckets :: MonadIO m => Tx 'RW -> WorldVersion -> m ()
+deleteClosedBuckets (Tx conn) version = liftIO $
+    execute conn "DELETE FROM ca_buckets WHERE valid_to IS NOT NULL AND valid_to <= ?" (Only version)
+
 
 deleteValidationVersion :: MonadIO m => Tx 'RW -> WorldVersion -> m ()
 deleteValidationVersion (Tx conn) worldVersion = liftIO $ do
@@ -1137,8 +1580,8 @@ addCommonValidations (Tx conn) version vs = liftIO $ do
         [] -> execute conn
                 [sql|
                     INSERT INTO validation_outcomes
-                        (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                    VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
+                        (ta_name, version, validations, metrics)
+                    VALUES (NULL, ?, ?, ?)
                 |]
                 (version, newValidations, newMetrics)
         _  -> execute conn
@@ -1535,6 +1978,9 @@ deleteOldestVersionsIfNeeded tx@(Tx conn) versionNumberToKeep =
                     versionsToDelete = filter (< cutoff) versions
 
                 forM_ versionsToDelete $ deleteValidationVersion tx
+                -- Versions from the cutoff on stay, they don't need what was
+                -- replaced at or before it
+                deleteClosedBuckets tx cutoff
                 pure versionsToDelete
             _ -> pure []
 
@@ -1553,6 +1999,10 @@ deleteStaleContent db DeletionCriteria{..} =
     deleteOldVersions tx = do
         toDelete <- filter versionIsTooOld <$> versionsBackwards tx
         forM_ toDelete $ deleteValidationVersion tx
+        -- They're the oldest ones, the versions after them don't need what 
+        -- was replaced up to the newest of them
+        -- (they come newest first)
+        forM_ (listToMaybe toDelete) $ deleteClosedBuckets tx
         pure $ length toDelete
 
     -- Streamed on purpose: the objects table has ~a million rows, and

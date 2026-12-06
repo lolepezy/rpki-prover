@@ -18,8 +18,20 @@ import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
+import           Network.Wai                 (pathInfo, requestHeaders, requestMethod, responseLBS)
+import           Network.HTTP.Types          (hAcceptEncoding, hContentEncoding, hContentType, hVary,
+                                              methodGet, methodHead, status200, status404, status405)
+import qualified Codec.Compression.GZip      as GZip
+import           Control.Exception           (SomeAsyncException, SomeException, catch, evaluate, 
+                                              fromException, throwIO)
+import qualified Data.ByteString             as BS
+import qualified Data.ByteString.Lazy        as LBS
+import           Data.Foldable               (for_)
+import           Data.Traversable            (for)
+import           Text.Blaze.Html             (Html)
+import           Text.Blaze.Html.Renderer.Utf8 (renderHtml)
 
-import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
+import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes, isJust)
 import qualified Data.Set                         as Set
 import qualified Data.List                        as List
 import qualified Data.Map.Strict                  as Map
@@ -66,7 +78,7 @@ httpServer :: AppContext -> Application
 httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         api     = apiServer,
         metrics = convert <$> textualMetrics,
-        ui      = uiServer appContext,
+        ui      = Tagged $ mainPageApp appContext,
         staticContent = serveDirectoryEmbedded $(makeRelativeToProject "static" >>= embedRecursiveDir),
         swagger = swaggerSchemaUIServer swaggerDoc
     }
@@ -110,13 +122,71 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         validityBulk = getBulkPrefixValidity appContext
     }
 
-    uiServer AppContext {..} = do
-        db <- liftIO $ readTVarIO database
-        version <- liftIO $ roTx db $ \tx -> DB.getLatestVersion tx 
+
+-- | The main page as it was rendered for the latest version, or rendered now
+-- if it hasn't been yet. Sent as it's kept, gzipped, to whoever accepts that.
+mainPageApp :: AppContext -> Application
+mainPageApp appContext req send
+    | pathInfo req `notElem` [[], [""]] = 
+        send $ responseLBS status404 [(hContentType, "text/plain")] "Not found.\n"
+    | requestMethod req `notElem` [methodGet, methodHead] = 
+        send $ responseLBS status405 [(hContentType, "text/plain")] "Method not allowed.\n"
+    | otherwise = do
+        page <- readTVarIO (appContext ^. #appState . #renderedMainPage) >>= \case
+                    Just page -> pure $ Just page
+                    Nothing   -> renderMainPage appContext
+        send $ case page of
+            Nothing -> 
+                responseLBS status404 [(hContentType, "text/plain")] "No finished validations yet.\n"
+            Just RenderedPage { gzipped }
+                | acceptsGzip -> responseLBS status200 
+                                    (htmlType <> [(hContentEncoding, "gzip"), (hVary, "Accept-Encoding")]) gzipped
+                | otherwise   -> responseLBS status200 
+                                    (htmlType <> [(hVary, "Accept-Encoding")]) (GZip.decompress gzipped)
+  where
+    htmlType = [(hContentType, "text/html;charset=utf-8")]
+    acceptsGzip = maybe False ("gzip" `BS.isInfixOf`) $ lookup hAcceptEncoding $ requestHeaders req
+
+-- | Render the main page every time a version is published, so that serving
+-- it costs nothing. What else it shows, e.g. the repositories and the system,
+-- is as of when it was rendered.
+refreshMainPage :: AppContext -> IO ()
+refreshMainPage appContext@AppContext {..} = go Nothing
+  where
+    go known = do
+        version <- atomically $ maybe (waitForAnyVersion appState) (fmap fst . waitForNewVersion appState) known
+        void (renderMainPage appContext) `catch` \(e :: SomeException) -> 
+            if isJust (fromException @SomeAsyncException e) 
+                then throwIO e
+                else logError logger [i|Could not render the main page of version #{version}: #{e}|]
+        go (Just version)
+
+-- | Render the main page of the latest version and keep it, gzipped
+renderMainPage :: AppContext -> IO (Maybe RenderedPage)
+renderMainPage appContext@AppContext {..} = do
+    (page, elapsed) <- timedMS $ do
+        html <- mainPageOfLatestVersion appContext
+        for html $ \(version, h, MetricsDto metrics) -> do
+            let gzipped = GZip.compress $ renderHtml h
+            void $ evaluate $ LBS.length gzipped
+            pure RenderedPage {..}
+    for_ page $ \p -> do
+        atomically $ modifyTVar' (appState ^. #renderedMainPage) $ \case
+            Just kept | kept ^. #version > p ^. #version -> Just kept
+            _                                            -> Just p
+        let version = p ^. #version
+            size = LBS.length (p ^. #gzipped) `div` 1024
+        logDebug logger [i|Rendered the main page of version #{version}, #{size}KB gzipped, took #{elapsed}ms.|]
+    pure page
+
+mainPageOfLatestVersion :: AppContext -> IO (Maybe (WorldVersion, Html, MetricsDto))
+mainPageOfLatestVersion appContext@AppContext {..} = do
+        db <- readTVarIO database
+        version <- roTx db $ \tx -> DB.getLatestVersion tx 
         case version of 
-            Nothing                      -> throwError err404 { errBody = "No finished validations yet." }
-            Just latestValidationVersion -> do                      
-                liftIO $ roTx db $ \tx -> do                    
+            Nothing                      -> pure Nothing
+            Just latestValidationVersion -> fmap Just $ do
+                roTx db $ \tx -> do                    
                     (commonValidations, commonMetrics, perTaOutcomes) <- 
                         DB.getValidationOutcomes tx latestValidationVersion
 
@@ -141,14 +211,16 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
 
                     systemInfo          <- readTVarIO $ appContext ^. #appState . #system
 
-                    pure $ mainPage
+                    pure (latestValidationVersion, 
+                          mainPage
                             latestValidationVersion
                             systemInfo
                             resolvedValidations
                             resolvedCommons
                             fetchesDtos
                             erikFetchesDtos
-                            metricsDto
+                            metricsDto,
+                          metricsDto)
 
 
 getVRPValidated :: (MonadIO m, MonadError ServerError m)
@@ -207,20 +279,21 @@ getRoasValidatedRaw :: (MonadIO m, MonadError ServerError m)
 getRoasValidatedRaw appContext version =     
     getValuesByVersion appContext version  
         (\_ -> pure Nothing)
-        getRoaDtos (pure . vrpExtDtosToCSV . fromMaybe [])
+        getRoas (pure . roasToCSV . fromMaybe [])
   where
-    getRoaDtos tx version_ = do  
-        roas <- DB.getRoas tx version_
-        fmap (Just . mconcat . mconcat) $ 
-            forM (perTA roas) $ \(taName, Roas r) -> 
-                forM (MonoidalMap.toList r) $ \(roaKey, roaPayload) ->                             
-                    DB.getLocationsByKey tx roaKey >>= \case 
-                        Nothing   -> pure []
-                        Just locs -> do 
-                            let uri = toText $ pickLocation locs
-                            pure $! [ VrpExtDto { vrp = toVrpDto vrp taName, .. }
-                                    | vrp <- roaPayloadToVrps roaPayload
-                                    ]
+    -- A ROA without a location isn't written, as before
+    getRoas tx version_ = do  
+        (roas, roasMs) <- timedMS $ do 
+            roas <- map (\(taName, Roas r) -> (taName, r)) . perTA <$> DB.getRoas tx version_
+            roas <$ evaluate (sum $ map (MonoidalMap.size . snd) roas)
+        (locations, locationsMs) <- timedMS $ do 
+            locations <- DB.getPickedLocations tx [ roaKey | (_, r) <- roas, roaKey <- MonoidalMap.keys r ]
+            locations <$ evaluate (Map.size locations)
+        logDebug (appContext ^. #logger) [i|vrps.csvext: ROAs read in #{roasMs}ms, their locations in #{locationsMs}ms.|]
+        pure $ Just [ (taName, toText location, roaPayloadToVrps roaPayload)
+                    | (taName, r) <- roas
+                    , (roaKey, roaPayload) <- MonoidalMap.toList r
+                    , Just location <- [Map.lookup roaKey locations] ]
 
 asMaybe :: (Eq a, Monoid a) => a -> Maybe a
 asMaybe a = if mempty == a then Nothing else Just a
@@ -246,6 +319,7 @@ getValuesByVersion AppContext {..} version readFromState readForVersion convertT
                 Left e            -> throwError $ err400 { errBody = [i|'version' is not valid #{v}, error: #{e}|] }
                 Right worlVersion -> convertToResult =<< getByVersion worlVersion
   where
+    -- The current version is in memory, for whatever is kept there
     getLatest = do
         atomically (readFromState appState) >>= \case   
             Nothing -> 
@@ -257,6 +331,12 @@ getValuesByVersion AppContext {..} version readFromState readForVersion convertT
                 pure $ Just values
 
     getByVersion worldVersion = do        
+        current   <- liftIO $ atomically $ (,) <$> readTVar (appState ^. #world) <*> readFromState appState
+        case current of 
+            (Just world, Just values) | world == worldVersion -> pure $ Just values
+            _                                                -> getStoredVersion worldVersion
+
+    getStoredVersion worldVersion = do        
         versions <- roTxT database DB.versionsBackwards        
         case filter (worldVersion == ) versions of
             [] -> throwError $ err404 { errBody = [i|Version #{worldVersion} doesn't exist.|] }
@@ -353,7 +433,13 @@ getMetrics :: (MonadIO m, MonadError ServerError m) =>
         -> m MetricsDto
 getMetrics appContext versionText = 
     getValuesByVersion appContext versionText
-        (\_ -> pure Nothing) 
+        -- What the main page was rendered with, if it's of the current version
+        (\appState -> do 
+            world <- readTVar $ appState ^. #world
+            page  <- readTVar $ appState ^. #renderedMainPage
+            pure $ case page of
+                Just RenderedPage { version, metrics } | Just version == world -> Just $ MetricsDto metrics
+                _                                                           -> Nothing)
         (\tx version -> 
             fmap Just $ toMetricsDto <$> 
                             DB.getCommonMetrics tx version <*> 

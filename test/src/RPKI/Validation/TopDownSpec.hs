@@ -3,7 +3,7 @@ module RPKI.Validation.TopDownSpec where
 import           Effectful
 import           Control.Concurrent.STM
 import           Control.Lens
-import           Control.Monad                    (void)
+import           Control.Monad                    (forM_, void)
 
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Short            as BSS
@@ -18,42 +18,50 @@ import qualified Data.Text                        as Text
 import           Data.Tuple.Strict
 import qualified Data.X509                        as X509
 import           Data.Generics.Product.Typed      (typed)
+import           Data.Generics.Product.Fields     (HasField', field')
 
 import           Test.Tasty
 import qualified Test.Tasty.HUnit                 as HU
 
-import           RPKI.AppState                    (instantToVersion)
+import           RPKI.AppState                    (instantToVersion, nextWorldVersion)
 import           RPKI.AppMonad
 import           RPKI.AppTypes                    (WorldVersion)
 import           RPKI.Parallel                    (ClosableQueue, closeCQueue, newCQueueIO, newWorkPool)
+import           Data.IORef                       (readIORef)
 import           RPKI.Config                      (ValidationAlgorithm (..))
 import           RPKI.Domain
 import           RPKI.Parse.Parse
 import           RPKI.AppContext                  (AppContext)
 import           RPKI.Reporting
-import           RPKI.Repository                  (FetchStatus (..), PublicationPointAccess (..),
+import           RPKI.Repository                  (FetchStatus (..), Fetcheables (..), PublicationPointAccess (..),
                                                    getPublicationPointsFromWellStructuredCert,
                                                    newRepository, rsyncPP, updateMeta')
 import qualified RPKI.Resources.IntervalContainers as IS
 import           RPKI.Resources.Types
-import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), serialiseField, toStorable)
+import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), serialiseField, toStorable, 
+                                                   toStorableObject)
 import qualified RPKI.Store.SQLite                as SQLite
 import           RPKI.Store.Database              (DB)
 import qualified RPKI.Store.Database              as DB
 import           RPKI.Store.Types
 import           RPKI.TestCommons
 import           RPKI.Time
-import           RPKI.Util                        (hashed, parseRpkiURL)
+import           RPKI.Util                        (hashed, manifestContentDigest, parseRpkiURL)
 import           RPKI.Validation.ObjectValidation (prevalidateObject, validateBgpSecAsns)
 import           RPKI.Validation.Types
 import           RPKI.Validation.TopDown
                 ( TroubledChildLoadPath (..)
-                , becomingValid
+                , RunKind (..)
                 , resolveTroubledChildByKey
                 , signedByCa
                 , validateCa
                 , validateManifests
+                , validatePartially
+                , validateRounds
                 )
+import           RPKI.Validation.TopDown.Bucket
+import           RPKI.Validation.TopDown.Partial
+
 import           RPKI.Validation.TopDown.Context
                 ( ChildSource (..)
                 , Limited (..)
@@ -70,6 +78,7 @@ import           RPKI.Validation.TopDown.Shortcuts
                 , makeChildWithIssues
                 , manifestValidityPeriod
                 , planManifests
+                , replaceMftShortcut
                 , revokedShortcutChildren
                 , shortcutWrites
                 , storeShortcuts
@@ -95,6 +104,28 @@ topDownRegressionGroup =
         , HU.testCase "Deletes the shortcut of a CA without an accepted manifest" shouldDeleteShortcutOfCaWithoutManifest
         , HU.testCase "Forces a snapshot only when no manifest can be used" shouldForceSnapshotOnlyWithoutFallback
         , HU.testCase "Tells integrity errors and the repository they are in" shouldTellIntegrityErrors
+        , HU.testCase "Keeps what is found under a CA in its own bucket" shouldKeepCaInItsOwnBucket
+        , HU.testCase "Folds a CA that loses the claim of its key into the caller" shouldFoldLostClaim
+        , HU.testCase "Gives back what a CA reports in the scope it was entered with" shouldGiveBackEntryScopeIssues
+        , partialRunGroup
+        ]
+
+partialRunGroup :: TestTree
+partialRunGroup =
+    testGroup "Partial runs"
+        [ HU.testCase "Works out where to start and what is gone" shouldPlanPartialRuns
+        , HU.testCase "Tells the changes of a full run that nothing asked for" shouldFindUnaskedChanges
+        , HU.testCase "Logs what is stored, with the digests of manifests" shouldLogStoredObjects
+        , HU.testCase "Makes dirty what changes in the log" shouldFindChangedKeys
+        , HU.testCase "Validates nothing when nothing is dirty" shouldValidateNothingWithoutDirtyCas
+        , HU.testCase "Validates only the CA that changed, as a full run does" shouldValidateOnlyTheChangedCa
+        , HU.testCase "Reaches a dirty CA under another one through the CAs between them" shouldReachDirtyCaUnderDirtyCa
+        , HU.testCase "Finds a child CA removed from the manifest gone" shouldFindRemovedChildGone
+        , HU.testCase "Keeps a child only if it would be entered the way it was" shouldKeepChildEnteredTheSameWay
+        , HU.testCase "Starts from the parent of a CA that doesn't claim its key" shouldEscalateToParent
+        , HU.testCase "Leaves a key with the certificate that claimed it" shouldLeaveKeyWithItsOwner
+        , HU.testCase "Gives a claimant the key when its owner is gone, in a partial run" (shouldGiveKeyToClaimant True)
+        , HU.testCase "Gives a claimant the key when its owner is gone, in a full run" (shouldGiveKeyToClaimant False)
         ]
 
 
@@ -286,15 +317,14 @@ shouldBoundManifestValidityByUpdateTimes = do
 shouldFindWhenObjectsBecomeValid :: HU.Assertion
 shouldFindWhenObjectsBecomeValid = do
     let atHour hours = Instant (hours * 3600 * nanosPerSecond)
-        now = atHour 100
         issuesOf = Validations . Map.fromList
         manifest = (newScope "manifest", Set.fromList [
-                        VWarn $ VWarning $ ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 103) now ])
+                        VWarn $ VWarning $ ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 103) ])
         roa      = (newScope "roa", Set.fromList [
                         VErr $ ValidationE $ ObjectValidityIsInTheFuture (atHour 102) (atHour 200) ])
         aspa     = (newScope "aspa", Set.fromList [
                         VErr $ ValidationE $ ObjectIsExpired (atHour 1) (atHour 50) ])
-        futureMft = ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 101) now
+        futureMft = ValidationE $ ThisUpdateTimeIsInTheFuture (atHour 101)
         -- How a manifest from the future is reported when there's an older one to use
         fallback = (newScope "fallback", Set.fromList [
                         VWarn $ VWarning $ ValidationE $ MftFallback futureMft (Serial 7) ])
@@ -321,7 +351,7 @@ shouldRememberWhenLeavesExpire =
         let roa notAfter = RoaChild (testRoaShortcut (objectKey 1) & #notAfter .~ Instant notAfter) (Serial 1)
             accept source child = void $ runValidatorIO (newScopes "accept") $
                                     acceptLeaf topDownContext source child
-            earliest = readTVarIO $ topDownContext ^. #earliestNotValidAfter
+            earliest = readTVarIO $ topDownContext ^. #bucket . #nextChange
 
         accept FromShortcut (roa 100)
         earliest >>= HU.assertEqual "Not for a leaf from its shortcut" mempty
@@ -510,8 +540,9 @@ shouldPlanManifests = do
             notAfter       = notAfter_,
             serial         = Serial 1,
             manifestNumber = Serial (fromIntegral k),
-            crlShortcut    = CrlShortcut (objectKey 1000) notBefore_ notAfter_,
-            hasIssues      = False
+            crlShortcut    = CrlShortcut (objectKey 1000) notBefore_ notAfter_ (testHash "crl"),
+            hasIssues      = False,
+            contentDigest  = testHash "digest"
         }
 
 
@@ -632,6 +663,540 @@ shouldTellIntegrityErrors = do
         Nothing (innermostRrdpPP $ subScope PPFocus testRsyncPP scope)
 
 
+-- | R1, R2: what is found under a CA is in its bucket, and what is found 
+-- under a CA under it is in the bucket of that one. A CA that doesn't claim 
+-- a key, here because nothing has been fetched for it, has no bucket: it's 
+-- a part of its parent's.
+shouldKeepCaInItsOwnBucket :: HU.Assertion
+shouldKeepCaInItsOwnBucket =
+    withIncrementalContext $ \appContext -> do
+        BucketTree {..} <- storeBucketTree appContext
+        (topDownContext, _) <- newTestTopDownContextAt appContext fixtureTime
+        (r, taState) <- runValidatorIO (newScopes "test") $ validateCa appContext topDownContext root
+        HU.assertEqual "The root is valid" (Right mempty) r
+
+        buckets <- readIORef $ topDownContext ^. #buckets
+        let bucketOf ski = [ b | b <- buckets, b ^. #key . #ski == ski ]
+            roasOf b = MonoidalMap.keys $ unRoas $ b ^. #payloads . #roas
+            warnings b = [ e | Validations vs <- [b ^. #state . #validations], 
+                               VWarn (VWarning (ValidationE e)) <- concatMap Set.toList (Map.elems vs) ]
+        case (bucketOf rootSki, bucketOf childSki) of
+            ([rootB], [childB]) -> do
+                HU.assertEqual "The ROA of the root" [rootRoa] (roasOf rootB)
+                HU.assertEqual "The ROA of the child" [childRoa] (roasOf childB)
+                HU.assertEqual "The child is under the root" (Just rootSki) (childB ^. #entry . #parentSki)
+                HU.assertEqual "Claimed by its certificate" childKey (childB ^. #entry . #certKey)
+                HU.assertEqual "The root has no parent" Nothing (rootB ^. #entry . #parentSki)
+                HU.assertEqual "Claimed by the root certificate" rootKey (rootB ^. #entry . #certKey)
+                HU.assertEqual "What the root reported" [NoMFTButCachedMft (toAKI rootSki)] (warnings rootB)
+                HU.assertEqual "What the child reported" [NoMFTButCachedMft (toAKI childSki)] (warnings childB)
+                HU.assertEqual "The manifest of the child's shortcut"
+                    (Just $ BucketManifest childMftKey childCrlKey (testHash "digest") (testHash "crl")) 
+                    (childB ^. #manifest)
+                -- Every new manifest of the root would change it otherwise
+                let Scopes { validationScope = Scope childScope } = childB ^. #entry . #scopes
+                HU.assertBool "The child is entered in the scope of the root, not of its manifest"
+                    (ObjectFocus rootMftKey `notElem` childScope)
+                HU.assertEqual "The pending CA is in its parent's bucket" 1 (rootB ^. #pps . #pendingCas)
+                HU.assertEqual "With its publication point" 
+                    True (pendingPP `elem` MonoidalMap.keys (unFetcheables $ rootB ^. #pps . #fetcheables))
+                HU.assertEqual "The child isn't pending" 0 (childB ^. #pps . #pendingCas)
+            other -> HU.assertFailure $ "Expected one bucket for the root and one for the child, got " <> show (length buckets)
+                                    <> ": " <> show (bimap length length other)
+        HU.assertEqual "There's no bucket of the pending CA" 2 (length buckets)
+        HU.assertEqual "Nothing is outside the buckets" mempty (taState ^. #validations)
+
+
+-- | R2: a certificate that loses the claim of its key has no bucket, its
+-- warning is in the state of the caller.
+shouldFoldLostClaim :: HU.Assertion
+shouldFoldLostClaim =
+    withIncrementalContext $ \appContext -> do
+        BucketTree {..} <- storeBucketTree appContext
+        (topDownContext, _) <- newTestTopDownContextAt appContext fixtureTime
+        let child = CaShort $ validCaShortcut childKey childSki testRsyncUrl
+        (r1, vs1) <- runValidatorIO (newScopes "first") $ validateCa appContext topDownContext child
+        (r2, vs2) <- runValidatorIO (newScopes "second") $ validateCa appContext topDownContext child
+        HU.assertEqual "The first one claims the key" (Right mempty) r1
+        HU.assertEqual "Its state is in its bucket" mempty (vs1 ^. #validations)
+        HU.assertEqual "The second one doesn't" (Right mempty) r2
+        let Validations issues = vs2 ^. #validations
+        HU.assertEqual "Its warning is in the caller's state"
+            [VWarn $ VWarning $ ValidationE $ MftAlreadyValidated $ toAKI childSki]
+            (concatMap Set.toList $ Map.elems issues)
+        buckets <- readIORef $ topDownContext ^. #buckets
+        HU.assertEqual "There's one bucket" 1 (length buckets)
+
+
+-- | R3: a hosted CA shares the publication point of its parent, so what it 
+-- reports about itself is in the scope it was entered with. It's in the 
+-- bucket of the CA, and it's given back to the caller rather than put into 
+-- the caller's state.
+shouldGiveBackEntryScopeIssues :: HU.Assertion
+shouldGiveBackEntryScopeIssues =
+    withIncrementalContext $ \appContext -> do
+        BucketTree {..} <- storeBucketTree appContext
+        let child = CaShort $ validCaShortcut childKey childSki testRsyncUrl
+            noMft = VWarn $ VWarning $ ValidationE $ NoMFTButCachedMft $ toAKI childSki
+            validateChild scopes = do 
+                (topDownContext, _) <- newTestTopDownContextAt appContext fixtureTime
+                (r, vs) <- runValidatorIO scopes $ validateCa appContext topDownContext child
+                buckets <- readIORef $ topDownContext ^. #buckets
+                pure (r, vs, buckets)
+
+        -- Entered with a scope of its own, the CA reports in scopes under it
+        (r, _, buckets) <- validateChild (newScopes "parent")
+        HU.assertEqual "Nothing in the scope it was entered with" (Right mempty) r
+        let Validations issues = mconcat $ map (^. #state . #validations) buckets
+        case [ scope | (scope, is) <- Map.toList issues, noMft `Set.member` is ] of
+            [childScope] -> do 
+                -- Entered with the scope that it reports in, as a hosted CA is
+                let entry = Scopes childScope (newScope "parent")
+                (r', vs', buckets') <- validateChild entry
+                HU.assertEqual "It's given back" (Right $ Set.singleton noMft) r'
+                HU.assertEqual "It's not in the caller's state" mempty (vs' ^. #validations)
+                HU.assertEqual "It's in the bucket of the CA" 
+                    (Validations $ Map.singleton childScope $ Set.singleton noMft)
+                    (mconcat $ map (^. #state . #validations) buckets')
+            other -> HU.assertFailure $ "Expected the warning in one scope, got " <> show other
+
+
+
+-- | §3.4: a tree of stored buckets, a ─ b ─ c, and a ─ d
+shouldPlanPartialRuns :: HU.Assertion
+shouldPlanPartialRuns = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        keys = Set.fromList . map ski
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing False Nothing
+        stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
+                                (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
+    HU.assertEqual "A key without a bucket is its issuers' that have one"
+        (keys [2, 3])
+        (resolveDirty stored (Map.singleton (ski 9) [ski 2, ski 8]) (keys [3, 9, 7]))
+    HU.assertEqual "A key with a dirty ancestor is reached from it"
+        (keys [2, 4]) (withoutDirtyAncestors stored $ keys [2, 3, 4])
+    HU.assertEqual "Through the keys between them"
+        (keys [1, 2, 3]) (withAncestors stored $ keys [3])
+    HU.assertEqual "What isn't validated or kept under a validated CA is gone, and what's under it"
+        (keys [2, 3]) (goneBuckets stored (keys [1]) (keys [4]))
+    HU.assertEqual "Unless it's validated somewhere else"
+        (keys [2]) (goneBuckets stored (keys [1, 3]) (keys [4]))
+    HU.assertEqual "What's kept isn't gone, nor what's under it"
+        mempty (goneBuckets stored (keys [1]) (keys [2, 4]))
+    HU.assertEqual "The bucket of the TA certificate" (Just $ ski 1) (fst <$> rootBucket stored)
+
+
+-- | The safety net (Phase 4), on the tree a ─ b ─ c, and a ─ d
+shouldFindUnaskedChanges :: HU.Assertion
+shouldFindUnaskedChanges = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        keys = Set.fromList . map ski
+        bucket parent = StoredBucket (objectKey 1) (ski <$> parent) (Hash mempty) mempty Nothing False Nothing
+        stored = Map.fromList [ (ski 1, bucket Nothing), (ski 2, bucket $ Just 1),
+                                (ski 3, bucket $ Just 2), (ski 4, bucket $ Just 1) ]
+        changed n parent = (ski n, ski <$> parent, objectKey 1)
+    HU.assertEqual "A dirty CA, and a new one under it"
+        mempty (unaskedChanges stored (keys [2]) [changed 2 (Just 1), changed 5 (Just 2)] [])
+    HU.assertEqual "Under a dirty CA, and on down through the ones that changed"
+        mempty (unaskedChanges stored (keys [1]) [changed 2 (Just 1), changed 3 (Just 2)] [ski 4])
+    HU.assertEqual "Not under a CA that didn't change"
+        (keys [3]) (unaskedChanges stored (keys [1]) [changed 3 (Just 2)] [])
+    HU.assertEqual "Nor when nothing is dirty"
+        (keys [2, 4]) (unaskedChanges stored mempty [changed 2 (Just 1)] [ski 4])
+    HU.assertEqual "The TA certificate isn't logged, a new one asks for its bucket"
+        mempty (unaskedChanges stored mempty [(ski 1, Nothing, objectKey 2), changed 2 (Just 1)] [])
+    HU.assertEqual "The same one doesn't"
+        (keys [1]) (unaskedChanges stored mempty [changed 1 Nothing] [])
+
+
+-- | Decision 6: storing an object logs its AKI, a manifest its digest too.
+-- An object that is already there isn't logged again.
+shouldLogStoredObjects :: HU.Assertion
+shouldLogStoredObjects =
+    withTestContext $ \appContext -> do
+        db <- readTVarIO $ appContext ^. #database
+        let prevalidated path = do
+                (Right (_, _, parsed), _) <- runValidatorIO (newScopes "fixture") $ readFixtureObject path
+                (Right ro, _) <- runValidatorIO (newScopes "prevalidate") $ prevalidateObject parsed
+                pure ro
+        mft  <- prevalidated fixturePath
+        cert <- prevalidated fixtureCaPath
+        before <- DB.roTx db DB.getChangeLogHead
+        DB.rwTx db $ \tx -> 
+            forM_ [mft, cert, mft] $ \ro -> 
+                DB.insertPreparedObject tx (DB.prepareObject $ toStorableObject $ Compressed $ WellStructuredRO ro) 
+                    (instantToVersion fixtureTime)
+        headAfter <- DB.roTx db DB.getChangeLogHead
+        changes   <- DB.roTx db $ \tx -> DB.getObjectChanges tx before headAfter
+        case (mft, map snd changes) of
+            (MftRO m, [ObjectChange mftAki (ManifestDigest digest), ObjectChange certAki AnyChange]) -> do
+                HU.assertEqual "The AKI of the manifest" (getAKI mft) (Just mftAki)
+                HU.assertEqual "Its digest" (manifestContentDigest $ m ^. #content) digest
+                HU.assertEqual "The AKI of the certificate" (getAKI cert) (Just certAki)
+            other -> HU.assertFailure $ "Expected a manifest and a certificate, got " <> show (snd other)
+
+
+-- | Decision 6: a CA is dirty if something under it changed, unless it's a 
+-- manifest or a CRL with the digest its bucket has. A bucket that's due is.
+shouldFindChangedKeys :: HU.Assertion
+shouldFindChangedKeys = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        aki n = AKI $ mkKI $ BS.replicate 20 n
+        keys  = Set.fromList . map ski
+        manifest = BucketManifest (objectKey 1) (objectKey 2) (testHash "mft") (testHash "crl")
+        bucket nextChange = StoredBucket (objectKey 3) Nothing (Hash mempty) 
+                                (EarliestValidityChange $ Instant nextChange) (Just manifest) False Nothing
+        stored = Map.fromList [ (ski 1, bucket 2000), (ski 2, bucket 2000), (ski 3, bucket 500),
+                                (ski 5, bucket 2000 & #hasIssues .~ True) ]
+    HU.assertEqual "Re-issued manifests and CRLs change nothing"
+        mempty
+        (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "mft"),
+                                  ObjectChange (aki 1) (CrlDigest $ testHash "crl") ])
+    HU.assertEqual "Unless the CA reported issues, they may be about the ones replaced"
+        (keys [5])
+        (changedKeys stored [ ObjectChange (aki 5) (ManifestDigest $ testHash "mft") ])
+    HU.assertEqual "Other ones do, and so does anything else"
+        (keys [1, 2, 4])
+        (changedKeys stored [ ObjectChange (aki 1) (ManifestDigest $ testHash "new"),
+                                  ObjectChange (aki 2) (CrlDigest $ testHash "new"),
+                                  ObjectChange (aki 4) AnyChange ])
+
+
+shouldValidateNothingWithoutDirtyCas :: HU.Assertion
+shouldValidateNothingWithoutDirtyCas =
+    withIncrementalContext $ \appContext -> do
+        tree <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored mempty
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        HU.assertEqual "No buckets" [] buckets
+
+
+-- | A new ROA under the child: only the child is validated, and its bucket
+-- is the one a full run gives
+shouldValidateOnlyTheChangedCa :: HU.Assertion
+shouldValidateOnlyTheChangedCa =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        newRoa <- placeholderObject appContext "new child ROA" Nothing
+        writeShortcuts appContext [(toAKI childSki, treeShortcut childMftKey childCrlKey [roaEntry newRoa])]
+
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored (Set.singleton childSki)
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        full <- fullRun appContext tree fixtureTime
+        case (buckets, [ b | b <- full, b ^. #key . #ski == childSki ]) of
+            ([b], [f]) -> do
+                HU.assertEqual "The child's" childSki (b ^. #key . #ski)
+                HU.assertEqual "With the new ROA" [newRoa] (MonoidalMap.keys $ unRoas $ b ^. #payloads . #roas)
+                HU.assertEqual "Entered the way it was" 
+                    ((^. #entry) <$> ((^. #details) =<< Map.lookup childSki stored)) (Just $ b ^. #entry)
+                HU.assertEqual "As a full run gives it" f b
+            other -> HU.assertFailure $ "Expected one bucket, got " <> show (bimap length length other)
+
+
+-- | §3.4, step 2: a dirty CA under another dirty CA is reached from that one,
+-- so the CAs between them can't be kept. Here the root and a grandchild are
+-- dirty, and the child between them didn't change.
+shouldReachDirtyCaUnderDirtyCa :: HU.Assertion
+shouldReachDirtyCaUnderDirtyCa =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        let grandSki = SKI $ mkKI "44444444444444444444"
+        grandKey    <- placeholderObject appContext "grandchild" (Just grandSki)
+        grandRoa    <- placeholderObject appContext "grandchild ROA" Nothing
+        newGrandRoa <- placeholderObject appContext "new grandchild ROA" Nothing
+        let grandShortcut roa = (toAKI grandSki, treeShortcut (objectKey 207) (objectKey 208) [roaEntry roa])
+        writeShortcuts appContext
+            [ (toAKI childSki, treeShortcut childMftKey childCrlKey
+                    [ roaEntry childRoa,
+                      (grandKey, caEntry $ validCaShortcut grandKey grandSki testRsyncUrl) ])
+            , grandShortcut grandRoa ]
+        stored <- fullRunOfTree appContext tree
+        HU.assertEqual "Three buckets" (Set.fromList [rootSki, childSki, grandSki]) (Map.keysSet stored)
+
+        writeShortcuts appContext [grandShortcut newGrandRoa]
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored (Set.fromList [rootSki, grandSki])
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        full <- fullRun appContext tree fixtureTime
+        let byKey = Map.fromList . map (\b -> (b ^. #key . #ski, b))
+        HU.assertEqual "All three are validated, as a full run validates them" (byKey full) (byKey buckets)
+
+
+shouldFindRemovedChildGone :: HU.Assertion
+shouldFindRemovedChildGone =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        writeShortcuts appContext [(toAKI rootSki, treeShortcut rootMftKey rootCrlKey [roaEntry rootRoa])]
+
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored (Set.singleton rootSki)
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        HU.assertEqual "The root is validated" [rootSki] (map (^. #key . #ski) buckets)
+        full <- fullRun appContext tree fixtureTime
+        HU.assertEqual "As a full run gives it" full buckets
+        HU.assertEqual "The child is gone" 
+            (Set.singleton childSki) (goneBuckets stored (Set.singleton rootSki) mempty)
+
+
+-- | The skip compares the whole entry: e.g. under the reconsidered RFC a 
+-- parent with fewer resources changes the overclaiming of its children
+shouldKeepChildEnteredTheSameWay :: HU.Assertion
+shouldKeepChildEnteredTheSameWay =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime stored (Set.singleton rootSki)
+        HU.assertEqual "The child is kept" (Right $ RanPartly $ Set.singleton childSki) r
+        HU.assertEqual "The root is validated, to the same bucket" 
+            [(rootSki, (^. #contentHash) <$> Map.lookup rootSki stored)]
+            [ (b ^. #key . #ski, Just $ b ^. #contentHash) | b <- buckets ]
+
+        let overclaimed = stored & ix childSki . #details . _Just . #entry . #overclaiming .~ True
+        (r', buckets', _) <- partialRunOfTree appContext tree fixtureTime overclaimed (Set.singleton rootSki)
+        HU.assertEqual "Entered another way, the child isn't kept" (Right $ RanPartly mempty) r'
+        HU.assertEqual "It's validated" 
+            (Set.fromList [rootSki, childSki]) (Set.fromList $ map (^. #key . #ski) buckets')
+
+
+-- | The certificate of the child expires, so the child doesn't claim its key 
+-- and belongs to the bucket of the root (R2). The run starts again from there.
+shouldEscalateToParent :: HU.Assertion
+shouldEscalateToParent =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTreeWith appContext $ #notAfter .~ momentAfter fixtureTime 1800
+        stored <- fullRunOfTree appContext tree
+        HU.assertEqual "Both have buckets" (Set.fromList [rootSki, childSki]) (Map.keysSet stored)
+
+        (r, buckets, _) <- partialRunOfTree appContext tree (momentAfter fixtureTime 2700) stored (Set.singleton childSki)
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        full <- fullRun appContext tree (momentAfter fixtureTime 2700)
+        HU.assertEqual "As a full run gives it" full buckets
+        case buckets of
+            [b] -> do
+                HU.assertEqual "The root is validated" rootSki (b ^. #key . #ski)
+                let Validations issues = b ^. #state . #validations
+                HU.assertBool "With the error of the child" $ 
+                    or [ True | VErr _ <- concatMap Set.toList $ Map.elems issues ]
+            _ -> HU.assertFailure $ "Expected one bucket, got " <> show (length buckets)
+        HU.assertEqual "The child is gone" 
+            (Set.singleton childSki) (goneBuckets stored (Set.singleton rootSki) mempty)
+
+
+-- | Decision 1: another certificate with the SKI of a bucket doesn't get it
+shouldLeaveKeyWithItsOwner :: HU.Assertion
+shouldLeaveKeyWithItsOwner =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        let elsewhere = SKI $ mkKI "33333333333333333333"
+            ownedByAnother = stored & ix childSki %~ \b -> b & #certKey .~ rootRoa & #parentSki ?~ elsewhere
+
+        (r, buckets, _) <- partialRunOfTree appContext tree fixtureTime ownedByAnother (Set.singleton rootSki)
+        HU.assertEqual "Nothing kept" (Right $ RanPartly mempty) r
+        case buckets of
+            [b] -> do
+                HU.assertEqual "Only the root has a bucket" rootSki (b ^. #key . #ski)
+                let Validations issues = b ^. #state . #validations
+                HU.assertBool "With the warning of the child" $ 
+                    VWarn (VWarning $ ValidationE $ MftAlreadyValidated $ toAKI childSki) 
+                        `elem` concatMap Set.toList (Map.elems issues)
+            _ -> HU.assertFailure $ "Expected one bucket, got " <> show (length buckets)
+        HU.assertEqual "The bucket of the owner stays" 
+            mempty (goneBuckets ownedByAnother (Set.singleton rootSki) mempty)
+
+
+-- | §3.3: the bucket of the child is claimed by another certificate, which 
+-- isn't under the root anymore, as if the child got a new certificate. The 
+-- certificate of the child waits for the key until the bucket is gone, and 
+-- then claims it in a follow-up round. It all ends as a full run without 
+-- stored buckets.
+shouldGiveKeyToClaimant :: Bool -> HU.Assertion
+shouldGiveKeyToClaimant partially =
+    withIncrementalContext $ \appContext -> do
+        tree@BucketTree {..} <- storeBucketTree appContext
+        stored <- fullRunOfTree appContext tree
+        let replaced = stored & ix childSki . #certKey .~ rootRoa
+            scope = if partially then SomeCas (Set.singleton rootSki) else WholeTa
+
+        (topDownContext, _) <- newTestTopDownContextAt appContext fixtureTime
+        taCert <- case root of
+                    CaFull c -> pure c
+                    other    -> HU.assertFailure ("Not a certificate: " <> show other)
+        repos <- either (HU.assertFailure . show) pure $ 
+                    getPublicationPointsFromWellStructuredCert $ taCert ^. #payload
+        (r, _) <- runValidatorIO (newScopes "test") $
+                    validateRounds appContext (topDownContext & #storedBuckets .~ storedFromMap replaced) repos taCert scope mempty
+
+        full <- fullRun appContext tree fixtureTime
+        let byKey = Map.fromList . map (\b -> (b ^. #key . #ski, b))
+        case r of
+            Right outcome -> do
+                HU.assertEqual "The buckets of a full run" (byKey full) (byKey $ outcome ^. #produced)
+                HU.assertEqual "Nothing is gone" 
+                    (if partially then Just mempty else Nothing) (outcome ^. #gone)
+                HU.assertEqual "Nobody is waiting" mempty (outcome ^. #claimants)
+            Left e -> HU.assertFailure $ "Failed: " <> show e
+
+
+-- | The buckets of a full run of the tree
+fullRun :: AppContext -> BucketTree -> Instant -> IO [CaBucket]
+fullRun appContext BucketTree {..} now = do
+    (topDownContext, _) <- newTestTopDownContextAt appContext now
+    (r, _) <- runValidatorIO (newScopes "test") $ validateCa appContext topDownContext root
+    HU.assertBool "The root is valid" (isRight r)
+    readIORef $ topDownContext ^. #buckets
+
+-- | The buckets of a full run, saved and read back the way a run reads them
+fullRunOfTree :: AppContext -> BucketTree -> IO (Map.Map SKI StoredBucket)
+fullRunOfTree appContext tree = do
+    db <- readTVarIO $ appContext ^. #database
+    buckets <- fullRun appContext tree fixtureTime
+    let ta = TaName "test"
+    bases <- DB.roTx db $ \tx -> DB.getCurrentBuckets tx [ta] mempty
+    let version = nextWorldVersion ((^. #headVersion) =<< Map.lookup ta bases) fixtureTime
+    void $ DB.rwTx db $ \tx -> DB.saveBuckets tx version $ 
+                DB.prepareBucketWrites bases mempty $ Map.singleton ta (AllBuckets buckets, mempty)
+    -- All of them, the way a partial run reads them
+    DB.roTx db $ \tx -> do 
+        let subtree parent = do 
+                kids <- DB.getStoredChildren tx ta parent
+                (kids <>) . mconcat <$> mapM subtree (Map.keys kids)
+        DB.getRootBucket tx ta >>= \case
+            Nothing          -> pure mempty
+            Just (ski, root) -> Map.insert ski root <$> subtree ski
+
+-- | A partial run of the tree with these buckets stored
+partialRunOfTree :: AppContext -> BucketTree -> Instant -> Map.Map SKI StoredBucket -> Set.Set SKI
+                -> IO (Either AppError RunKind, [CaBucket], ValidationState)
+partialRunOfTree appContext BucketTree {..} now stored dirty = do
+    (topDownContext, _) <- newTestTopDownContextAt appContext now
+    taCert <- case root of
+                CaFull c -> pure c
+                other    -> HU.assertFailure ("Not a certificate: " <> show other)
+    repos <- either (HU.assertFailure . show) pure $ 
+                getPublicationPointsFromWellStructuredCert $ taCert ^. #payload
+    (r, vs) <- runValidatorIO (newScopes "test") $
+                validatePartially appContext (topDownContext & #storedBuckets .~ storedFromMap stored) repos taCert dirty
+    buckets <- readIORef $ topDownContext ^. #buckets
+    pure (r, buckets, vs)
+
+
+-- | A root CA, the fixture certificate, with a ROA, a CA child with a ROA and 
+-- a CA child that nothing has been fetched for. All from shortcuts.
+data BucketTree = BucketTree {
+        root        :: Ca,
+        rootKey     :: ObjectKey,
+        rootSki     :: SKI,
+        childSki    :: SKI,
+        childKey    :: ObjectKey,
+        rootRoa     :: ObjectKey,
+        childRoa    :: ObjectKey,
+        rootMftKey  :: ObjectKey,
+        rootCrlKey  :: ObjectKey,
+        childMftKey :: ObjectKey,
+        childCrlKey :: ObjectKey,
+        pendingPP   :: RpkiURL
+    }
+
+storeBucketTree :: AppContext -> IO BucketTree
+storeBucketTree appContext = storeBucketTreeWith appContext id
+
+-- | The same, with the shortcut of the child CA changed
+storeBucketTreeWith :: AppContext -> (CaShortcut -> CaShortcut) -> IO BucketTree
+storeBucketTreeWith appContext changeChild = do
+    db <- readTVarIO $ appContext ^. #database
+    (Right (url, _, parsed), _) <- runValidatorIO (newScopes "fixture") $ readFixtureObject fixtureCaPath
+    (Right (CerRO cert), _) <- runValidatorIO (newScopes "prevalidate") $ prevalidateObject parsed
+    rootKey <- storeLifecycle db (instantToVersion fixtureTime) (WellStructuredRO (CerRO cert)) url
+    Right (PublicationPointAccess (rootRrdp :| [rootRsync])) <-
+        pure $ getPublicationPointsFromWellStructuredCert cert
+
+    let rootSki     = getSKI cert
+        childSki    = SKI (mkKI "11111111111111111111")
+        pendingSki  = SKI (mkKI "22222222222222222222")
+        rootMftKey  = objectKey 205
+        rootCrlKey  = objectKey 206
+        childMftKey = objectKey 203
+        childCrlKey = objectKey 204
+        pendingPP   = RsyncU pendingRsyncUrl
+        fetched pp  = updateMeta' (newRepository pp) (#status .~ FetchedAt fixtureTime)
+    childKey   <- placeholderObject appContext "child" (Just childSki)
+    pendingKey <- placeholderObject appContext "pending" (Just pendingSki)
+    rootRoa    <- placeholderObject appContext "root ROA" Nothing
+    childRoa   <- placeholderObject appContext "child ROA" Nothing
+    DB.rwTx db $ \tx -> DB.saveRepositories tx $
+        updateMeta' (newRepository pendingPP) (#status .~ Pending) :
+        map fetched [getRpkiURL rootRrdp, getRpkiURL rootRsync, RsyncU testRsyncUrl]
+
+    writeShortcuts appContext 
+        [ (toAKI rootSki, treeShortcut rootMftKey rootCrlKey
+                [ roaEntry rootRoa
+                , (childKey, caEntry $ changeChild $ validCaShortcut childKey childSki testRsyncUrl)
+                , (pendingKey, caEntry $ validCaShortcut pendingKey pendingSki pendingRsyncUrl) ])
+        , (toAKI childSki, treeShortcut childMftKey childCrlKey [roaEntry childRoa]) ]
+    pure BucketTree { root = CaFull (Located Nothing cert), .. }
+  where
+    pendingRsyncUrl = case parseRpkiURL "rsync://pending.example.net/repo/" of
+                        Right (RsyncU u) -> u
+                        other            -> error $ "Not an rsync URL: " <> show other
+
+roaEntry :: ObjectKey -> (ObjectKey, MftEntry)
+roaEntry key = (key, MftEntry "a.roa" (RoaChild (testRoaShortcut key & validNow) (Serial 1)) Nothing)
+
+caEntry :: CaShortcut -> MftEntry
+caEntry c = MftEntry "a.cer" (CaChild c (Serial 2)) (Just ValidCaChild)
+
+treeShortcut :: ObjectKey -> ObjectKey -> [(ObjectKey, MftEntry)] -> MftShortcut
+treeShortcut mftKey crlKey entries = testMftShortcut entries 
+    & #key .~ mftKey & validNow 
+    & #crlShortcut .~ CrlShortcut crlKey (momentAfter fixtureTime (-3600)) (momentAfter fixtureTime 3600) (testHash "crl")
+
+writeShortcuts :: AppContext -> [(AKI, MftShortcut)] -> IO ()
+writeShortcuts appContext shortcuts = do
+    shortcutQueue <- newCQueueIO 10
+    mapM_ (uncurry $ replaceMftShortcut shortcutQueue) shortcuts
+    atomically $ closeCQueue shortcutQueue
+    storeShortcuts appContext shortcutQueue
+
+-- | An object for a shortcut to refer to, and a certificate if it's of a CA. 
+-- Validation from shortcuts doesn't read them.
+placeholderObject :: AppContext -> String -> Maybe SKI -> IO ObjectKey
+placeholderObject appContext name ski = do
+    db <- readTVarIO $ appContext ^. #database
+    let blob = BS.pack $ map (fromIntegral . fromEnum) name
+        type_ = maybe ROA (const CER) ski
+    DB.rwTx db $ \tx@(DB.Tx conn) -> do
+        key <- DB.saveObject tx (OriginalRO (ObjectOriginal blob) mempty (testHash blob) type_) 
+                    (instantToVersion fixtureTime)
+        mapM_ (\s ->
+            SQLite.execute conn "INSERT INTO certificates(object_key, ski, aki) VALUES (?, ?, NULL)" (key, s)) ski
+        pure key
+
+validCaShortcut :: ObjectKey -> SKI -> RsyncURL -> CaShortcut
+validCaShortcut key ski rsyncUrl = testCaShortcut key 
+    & #ski .~ ski 
+    & #ppas .~ PublicationPointAccess (NonEmpty.singleton $ rsyncPP rsyncUrl)
+    & validNow
+
+validNow :: (HasField' "notBefore" s Instant, HasField' "notAfter" s Instant) => s -> s
+validNow s = s & field' @"notBefore" .~ momentAfter fixtureTime (-3600) 
+               & field' @"notAfter"  .~ momentAfter fixtureTime 3600
+
+-- | When the fixture CA certificate is valid
+fixtureTime :: Instant
+fixtureTime = Instant $ 1_622_505_600 * 1_000_000_000
+
+fixtureCaPath :: FilePath
+fixtureCaPath = "./test/data/overcleaiming/2R93viIBHX4dV12fmttfjhYOX9k.cer"
+
+testRsyncUrl :: RsyncURL
+testRsyncUrl = case parseRpkiURL "rsync://host/repo/" of
+                    Right (RsyncU u) -> u
+                    other            -> error $ "Not an rsync URL: " <> show other
+
+
 -- | Shortcuts are only used by incremental validation
 withIncrementalContext :: (AppContext -> IO a) -> IO a
 withIncrementalContext f =
@@ -660,9 +1225,15 @@ validateCaManifests appContext ppUrl aki = do
 -- | The context of validating a TA, with the queue of its shortcut writes
 newTestTopDownContext :: AppContext -> IO (TopDownContext, ClosableQueue MftShortcutOp)
 newTestTopDownContext appContext = do
-    db <- readTVarIO $ appContext ^. #database
     Now now <- thisInstant
-    shortcutQueue <- newCQueueIO 10
+    newTestTopDownContextAt appContext now
+
+-- | The same, validating as of `now`
+newTestTopDownContextAt :: AppContext -> Instant -> IO (TopDownContext, ClosableQueue MftShortcutOp)
+newTestTopDownContextAt appContext now = do
+    db <- readTVarIO $ appContext ^. #database
+    -- Big enough for the shortcut writes of the tests, nothing reads them
+    shortcutQueue <- newCQueueIO 100
     workPool      <- newWorkPool
     publicationPoints <- DB.roTx db DB.getPublicationPoints
     allTas <- newAllTasTopDownContext (instantToVersion now) publicationPoints shortcutQueue mempty workPool
@@ -673,7 +1244,7 @@ newTestTopDownContext appContext = do
 fixtureCa :: IO Ca
 fixtureCa = do
     (Right ca, _) <- runValidatorIO (newScopes "ca") $ do
-        (_, _, parsed) <- readFixtureObject "./test/data/overcleaiming/2R93viIBHX4dV12fmttfjhYOX9k.cer"
+        (_, _, parsed) <- readFixtureObject fixtureCaPath
         prevalidateObject parsed >>= \case
             CerRO c -> pure $ CaFull $ Located Nothing c
             other   -> error $ "Not a CA certificate: " <> show other
@@ -692,8 +1263,9 @@ shortcutMetaUntil now notAfter_ = DB.MftShortcutMeta {
         notAfter       = notAfter_,
         serial         = Serial 1,
         manifestNumber = Serial 1,
-        crlShortcut    = CrlShortcut (objectKey 3) (momentAfter now (-3600)) notAfter_,
-        hasIssues      = False
+        crlShortcut    = CrlShortcut (objectKey 3) (momentAfter now (-3600)) notAfter_ (testHash "crl"),
+        hasIssues      = False,
+        contentDigest  = testHash "digest"
     }
 
 -- | A manifest of the AKI that is known, but whose object is not a manifest,
@@ -737,8 +1309,9 @@ testMftShortcut entries = MftShortcut {
         notAfter       = Instant 1,
         serial         = Serial 1,
         manifestNumber = Serial 1,
-        crlShortcut    = CrlShortcut (objectKey 101) (Instant 0) (Instant 1),
-        hasIssues      = False
+        crlShortcut    = CrlShortcut (objectKey 101) (Instant 0) (Instant 1) (testHash "crl"),
+        hasIssues      = False,
+        contentDigest  = testHash "digest"
     }
 
 testCaShortcut :: ObjectKey -> CaShortcut
@@ -750,10 +1323,6 @@ testCaShortcut key = CaShortcut {
         notAfter  = Instant 1,
         resources = AllResources Inherit Inherit Inherit
     }
-  where
-    testRsyncUrl = case parseRpkiURL "rsync://host/repo/" of
-                        Right (RsyncU u) -> u
-                        other            -> error $ "Not an rsync URL: " <> show other
 
 testRoaShortcut :: ObjectKey -> RoaShortcut
 testRoaShortcut key = RoaShortcut {

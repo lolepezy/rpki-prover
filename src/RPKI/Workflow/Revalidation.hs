@@ -10,6 +10,12 @@
      that isn't current yet is no exception: validation falls back from it,
      and revalidates once it is (see `becomingValid`).
 
+     Unless a run would validate the CA again anyway, by the rule it finds
+     the CAs that changed with (decision 6, `changedKeys`): its CRL revokes
+     other serials, or the CA has issues, which may be about the manifest or
+     the CRL that the new one replaces. Waking the validation only later, for
+     something else, would leave such a CA as it was until then.
+
      A manifest of a CA that no certificate in the cache has the key of is no 
      reason either: validation can't get to it. Neither is a manifest that the 
      CA didn't sign: anyone can publish one with the AKI of any CA, and 
@@ -24,8 +30,13 @@
 module RPKI.Workflow.Revalidation where
 
 import           Control.Lens
+import           Control.Monad
 import           Control.Monad.IO.Class
 import           GHC.Generics
+
+import           Data.Map.Strict                   (Map)
+import qualified Data.Map.Strict                   as Map
+import qualified Data.Set                          as Set
 
 import           RPKI.Config
 import           RPKI.Domain
@@ -34,6 +45,7 @@ import qualified RPKI.Store.Database               as DB
 import           RPKI.Store.Types
 import           RPKI.Time
 import           RPKI.Validation.TopDown           (signedByCa)
+import           RPKI.Validation.TopDown.Partial   (changedKeys, maxLoggedChanges)
 import           RPKI.Validation.TopDown.Shortcuts (shortcutIsUsable)
 
 
@@ -41,7 +53,8 @@ import           RPKI.Validation.TopDown.Shortcuts (shortcutIsUsable)
 data ManifestVerdict
     -- | Validation can come out different because of it
     = Revalidate
-    -- | It lists the same objects as the manifest the last validation accepted
+    -- | It lists the same objects as the manifest the last validation accepted,
+    -- and the bucket of the CA doesn't make a run validate it again
     | SameAsShortcut
     -- | No certificate in the cache has the key of the CA, so validation 
     -- can't get to the manifest. The certificate is a new object when it 
@@ -68,16 +81,23 @@ data RevalidationDecision = RevalidateNow
 -- manifest. They all have the same key anyway (`validateSKIMatchesPublicKey`),
 -- unless some way into the cache skips that check, and then the first one 
 -- found could make the manifest of the CA look unsigned.
+--
+-- `caChanged` tells whether a run would validate the CA of the manifest again
+-- (`changedSinceBuckets`).
 manifestVerdict :: MonadIO m
-                => Tx mode -> ValidationAlgorithm -> Now -> NewManifest -> m ManifestVerdict
-manifestVerdict tx algorithm now newManifest = do
+                => Tx mode -> ValidationAlgorithm -> Now -> (AKI -> m Bool) -> NewManifest -> m ManifestVerdict
+manifestVerdict tx algorithm now caChanged newManifest = do
     same <- case algorithm of
         FullEveryIteration -> pure False
         Incremental        ->
             DB.getMftShorcutMeta tx newManifest.aki >>= \case
                 Nothing       -> pure False
-                Just shortcut -> sameAsShortcut now newManifest shortcut . fmap (.contentDigest)
+                Just shortcut -> do
+                    sameContent <- sameAsShortcut now newManifest shortcut . fmap (.contentDigest)
                                     <$> DB.getMftMetaByKey tx shortcut.key
+                    if sameContent
+                        then not <$> caChanged newManifest.aki
+                        else pure False
     if same
         then pure SameAsShortcut
         else do
@@ -102,6 +122,37 @@ manifestVerdict tx algorithm now newManifest = do
 sameAsShortcut :: Now -> NewManifest -> MftShortcutMeta -> Maybe Hash -> Bool
 sameAsShortcut now newManifest shortcut digest =
     shortcutIsUsable now shortcut && digest == Just newManifest.contentDigest
+
+-- | The changes in the log that the buckets of each TA don't have yet
+-- (decision 6), the ones a run of the TA goes through. `Nothing` when a TA
+-- has too many of them: a run validates it whole. So is a TA without
+-- buckets, it has none.
+pendingChanges :: MonadIO m => Tx mode -> [TaName] -> m (Maybe (Map TaName [ObjectChange]))
+pendingChanges tx tas = do
+    -- The heads of the TAs, not their buckets
+    bases   <- DB.getCurrentBuckets tx tas (Set.fromList tas)
+    logHead <- DB.getChangeLogHead tx
+    let seen = Map.mapMaybe (\b -> b ^. #seenSeq <$ b ^. #headVersion) bases
+    if Map.null seen
+        then pure $ Just mempty
+        else if logHead - minimum seen > maxLoggedChanges
+            then pure Nothing
+            else do
+                changes <- DB.getObjectChanges tx (minimum seen) logHead
+                pure $ Just $ Map.map (\s -> [ c | (q, c) <- changes, q > s ]) seen
+
+-- | Whether a run would validate the CA again: by its changes in the log
+-- that a TA doesn't have yet, against its bucket in that TA (`changedKeys`).
+-- A CA without a bucket is left to the comparison with its shortcut.
+changedSinceBuckets :: MonadIO m => Tx mode -> Maybe (Map TaName [ObjectChange]) -> AKI -> m Bool
+changedSinceBuckets _  Nothing        _   = pure True
+changedSinceBuckets tx (Just pending) aki@(AKI ki) =
+    fmap or $ forM (Map.toList pending) $ \(ta, changes) ->
+        case [ c | c@(ObjectChange a _) <- changes, a == aki ] of
+            []   -> pure False
+            ofCa -> do
+                stored <- DB.getStoredBuckets tx ta [SKI ki]
+                pure $ not $ Map.null stored || Set.null (changedKeys stored ofCa)
 
 -- | How many of the certificates with the SKI of a CA a manifest is checked
 -- against, the most recent ones. Real CAs have one or two. Anyone can publish 

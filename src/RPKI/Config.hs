@@ -179,6 +179,16 @@ data ValidationConfig = ValidationConfig {
         validationRFC                  :: ValidationRFC,
         validationAlgorithm            :: ValidationAlgorithm,
 
+        -- Whether a TA can be validated in part: the CAs that changed, and 
+        -- the ones whose objects expire or become valid (PER-CA-REVALIDATION.md).
+        -- Without it, every validation is of the whole TA.
+        partialValidation              :: Bool,
+
+        -- With partial validation, how often a TA is validated whole at least
+        -- (PER-CA-REVALIDATION.md, Phase 5.2). Without it, every validation is
+        -- of the whole TA, and revalidationInterval is how often.
+        wholeValidationInterval        :: Seconds,
+
         minimalRevalidationInterval :: Seconds
     }
     deriving stock (Eq, Ord, Show, Generic)
@@ -353,6 +363,8 @@ defaultConfig = Config {
         maxTaRepositories              = 1000,
         validationRFC                  = StrictRFC,
         validationAlgorithm            = FullEveryIteration,
+        partialValidation              = True,
+        wholeValidationInterval        = 1 * hour,
         minimalRevalidationInterval    = Seconds 30
     },
     fetchIntervalConfig = FetchIntervalConfig {
@@ -452,6 +464,22 @@ adjustConfig config = config
         -- to accomodate for a weird case of longLivedCacheLifeTime < shortLivedCacheLifeTime
         -- we still want some correctness here, so the "short" one should be shorter
         & #shortLivedCacheLifeTime %~ (`min` (config ^. #longLivedCacheLifeTime))
+
+-- | Never partial (PER-CA-REVALIDATION.md, §3.4): in the one-off mode, 
+-- without shortcuts to skip CAs with, or when it's switched off.
+partialValidationAllowed :: Config -> Bool
+partialValidationAllowed config = 
+    config ^. typed @ValidationConfig . #partialValidation
+    && config ^. typed @ValidationConfig . #validationAlgorithm == Incremental
+    && case config ^. #proverRunMode of
+        ServerMode   -> True
+        OneOffMode _ -> False
+
+-- | How long a TA goes at most without being validated whole
+wholeValidationEvery :: Config -> Seconds
+wholeValidationEvery config
+    | partialValidationAllowed config = config ^. typed @ValidationConfig . #wholeValidationInterval
+    | otherwise                       = config ^. typed @ValidationConfig . #revalidationInterval
 
 defaultsLogLevel :: LogLevel
 defaultsLogLevel = InfoL
