@@ -8,6 +8,7 @@ import           Effectful
 import           Control.Concurrent.STM
 import           Control.Monad
 
+import qualified Data.ByteString.Short            as BSS
 import           Data.Foldable
 import qualified Data.Map.Strict                  as Map
 import qualified Data.List                        as List
@@ -16,8 +17,11 @@ import           Data.Text                        (Text)
 import           Data.Tuple.Strict
 
 import           RPKI.AppContext
+import           RPKI.AppTypes                    (Size)
+import           RPKI.CCR                         (signedObjectAccessDescriptions)
 import           RPKI.Domain
 import           RPKI.Parallel
+import           RPKI.Parse.Internal.Common       (tbsSiaExt)
 import           RPKI.Repository
 
 import           RPKI.Store.Base.Storable
@@ -78,10 +82,11 @@ makeMftShortcut :: ObjectKey
                 -> Validated WellStructuredMft -> [(ObjectKey, MftEntry)] 
                 -> Keyed (Validated CrlObject) 
                 -> Bool
+                -> Maybe CcrManifest
                 -> MftShortcut   
 makeMftShortcut key 
     (Validated mftObject) (Map.fromList -> nonCrlEntries) 
-    (Keyed (Validated validCrl) crlKey) hasIssues = 
+    (Keyed (Validated validCrl) crlKey) hasIssues ccrManifest = 
   let
     ValidityPeriod {..} = manifestValidityPeriod mftObject
     serial = getSerial mftObject
@@ -94,6 +99,26 @@ makeMftShortcut key
             notAfter = nextUpdateTime
         }            
     in MftShortcut { .. }
+
+-- | What a CCR says about the manifest, given the size of its DER, which the
+-- parsed manifest doesn't have. The locations are the signed object ones of 
+-- its EE certificate.
+makeCcrManifest :: WellStructuredMft -> Maybe Size -> Maybe CcrManifest
+makeCcrManifest mft knownSize = do
+    size      <- knownSize
+    sia       <- tbsSiaExt $ BSS.fromShort mft.eeCert.encoded
+    locations <- BSS.toShort <$> signedObjectAccessDescriptions sia
+    pure CcrManifest { hash = getHash mft, thisUpdate = mft.content.thisTime, .. }
+
+-- | The period in which a manifest can be used: its EE certificate has to be
+-- valid and the manifest itself has to be current, i.e. between thisUpdate and
+-- nextUpdate (https://www.rfc-editor.org/rfc/rfc9286.html#section-6.3).
+-- `getValidityPeriod` of a manifest is only the EE certificate's.
+manifestValidityPeriod :: WellStructuredMft -> ValidityPeriod
+manifestValidityPeriod mft =
+    let ValidityPeriod eeNotBefore eeNotAfter = getValidityPeriod mft
+        Manifest { thisTime, nextTime } = mft.content
+    in ValidityPeriod (max eeNotBefore thisTime) (min eeNotAfter nextTime)
 
 makeChildWithIssues :: ObjectKey -> Text -> Maybe CaChildValidity -> MftEntry
 makeChildWithIssues childKey fileName caCert =

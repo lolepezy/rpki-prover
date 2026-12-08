@@ -55,9 +55,7 @@ import           Data.Proxy
 import           Data.X509.Validation             (SignatureVerification (..))
 
 import           RPKI.AppContext
-import           RPKI.AppState                    (versionToInstant)
 import           RPKI.CCR                         (CcrTaState)
-import           RPKI.CCR.Walk                    (walkShortcuts)
 import           RPKI.AppMonad
 import           RPKI.AppTypes
 import           RPKI.Config
@@ -104,6 +102,9 @@ After that, validation is recursive for each CA:
 - Each child on the manifest is either validated in full (`validateChildObject`) 
   or taken from its shortcut (`collectPayloads`). A CA child is validated with 
   its sub-tree, any other child is taken in one place, `acceptLeaf`.
+- With `--with-ccr` the tree itself is kept for a CCR (RPKI.CCR) as well: the 
+  manifest that a CA ends up with (`acceptManifest`) and the CA certificates 
+  that are valid (`acceptCaCert`).
 - For new manifests, shortcuts are re-created and saved into a separate queue.
 
 The idea behind shortcuts is as follows:
@@ -137,8 +138,8 @@ data TopDownResult = TopDownResult {
         -- | CAs that nothing had been fetched for, with publication points
         -- that hadn't been tried yet
         pendingCas             :: Sum Int,
-        -- | What the walk of the TA's shortcuts found for a CCR, `Nothing` 
-        -- when there was no walk (no CCR, or the validation didn't finish)
+        -- | The manifests and the TA certificate of the TA for a CCR, 
+        -- `Nothing` when no CCR is made
         ccr                    :: Maybe CcrTaState
     }
     deriving stock (Show, Eq, Ord, Generic)    
@@ -167,43 +168,11 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
     let writerCap  = caps
         workerCaps = [0 .. caps - 1]
     setNumCapabilities (caps + 1)
-    results <- (`IOExc.finally` setNumCapabilities caps) $
+    (`IOExc.finally` setNumCapabilities caps) $
         Async.withAsyncOn writerCap (storeShortcuts appContext shortcutQueue `IOExc.finally` closeQueue) $ \writer ->
             Async.withAsync (validateAll shortcutQueue workerCaps `IOExc.finally` closeQueue) $ \validation ->
                 fst <$> Async.waitBoth validation writer
-
-    -- All the shortcut writes are flushed now, so the shortcuts are the tree 
-    -- as this validation found it, and the CCR walk can read them.
-    if config ^. #withCcr
-        then Map.traverseWithKey walkShortcutsOf results
-        else pure $ Map.map fst results
   where
-    walkShortcutsOf taName (result, walkable)
-        -- A TA interrupted by a timeout or a limit, or one with CAs that data 
-        -- may still come for (`pendingCas`), keeps what its last walk found. 
-        -- A CCR of an incomplete tree would look as if a part of it had vanished.
-        | not walkable = pure result
-        | otherwise    = do
-            (z, elapsed) <- timedMS $ roTxT database $ \tx -> 
-                DB.getTA tx taName >>= \case
-                    Nothing -> pure Nothing
-                    Just StorableTA { taCertKey } -> 
-                        Just <$> walkShortcuts tx now maxDepth taCertKey
-            case z of
-                Nothing -> do 
-                    logError logger [i|No TA certificate for #{taName}, there's nothing to walk for a CCR.|]
-                    pure result
-                Just (ccrState, problems) -> do
-                    for_ problems $ \problem -> 
-                        logError logger [i|CCR walk of #{taName}: #{problem}|]
-                    let manifestCount = length $ ccrState ^. #manifests
-                    logInfo logger $ [i|Walked the shortcuts of TA '#{taName}' for a CCR, |] <> 
-                                     [i|found #{manifestCount} manifests, took #{elapsed}ms.|]
-                    pure $ result & #ccr ?~ ccrState
-
-    now      = Now $ versionToInstant worldVersion
-    maxDepth = fromIntegral $ config ^. typed @ValidationConfig . #maxCertificatePathDepth
-
     validateAll shortcutQueue workerCaps = do 
         publicationPoints <- roTxT database DB.getPublicationPoints
         multiLocationKeys <- roTxT database DB.getMultiLocationShortcutChildren
@@ -228,15 +197,11 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
         void $ timeout (toMicroseconds maxDuration) $ 
             forM_ tas $ \(_, _, task) -> waitTask task
 
-        -- Every TA with whether its validation got through the whole tree
         fmap Map.fromList $ forM tas $ \(tal, topDownContext, task) -> 
             fmap (getTaName tal, ) $ 
                 pollTask task >>= \case
-                    Just r  -> do 
-                        result <- either IOExc.throwIO pure r
-                        limited <- readTVarIO $ topDownContext ^. #interruptedByLimit
-                        pure (result, limited == CanProceed && getSum (result ^. #pendingCas) == 0)
-                    Nothing -> (, False) <$> timedOut tal topDownContext
+                    Just r  -> either IOExc.throwIO pure r
+                    Nothing -> timedOut tal topDownContext
 
     timedOut tal topDownContext = do
         let taName = getTaName tal
@@ -248,11 +213,14 @@ validateMultipleTAs appContext@AppContext {..} worldVersion tals = do
             <*> readTVar (topDownContext ^. #rsyncPublicationPoints)
             <*> readTVar (topDownContext ^. #snapshotCandidates)
             <*> readTVar (topDownContext ^. #pendingCas)
+        -- No payloads, so no manifests either
+        (ccr, _) <- ccrTaState appContext topDownContext False
         pure $ fromValidations validations 
                 & #discoveredRepositories .~ discoveredRepositories
                 & #rsyncPublicationPoints .~ rsyncPublicationPoints
                 & #snapshotCandidates .~ snapshotCandidates
                 & #pendingCas .~ Sum pendingCas
+                & #ccr .~ ccr
 
     maxDuration = config ^. typed @SystemConfig . #validationWorkerLimits . #workerTimeout
 
@@ -281,6 +249,13 @@ validateTA appContext@AppContext{..} tal topDownContext = do
     when (getSum pendingCas > 0) $
         logDebug logger [i|#{taName}: #{getSum pendingCas} CA(s) with nothing fetched and publication points not tried yet.|]
 
+    -- The payloads of a TA that failed as a whole are not used, 
+    -- so its manifests are not used either
+    (ccr, skippedManifests) <- ccrTaState appContext topDownContext (isRight r)
+    when (skippedManifests > 0) $
+        logWarn logger $ [i|#{taName}: #{skippedManifests} manifest(s) are not in the CCR, |] <> 
+                         [i|their size or signed object location is not known.|]
+
     case r of
         Left _ -> 
             pure $ fromValidations topDownValidations 
@@ -289,6 +264,7 @@ validateTA appContext@AppContext{..} tal topDownContext = do
                     & #earliestValidityChange .~ earliestValidityChange
                     & #snapshotCandidates .~ snapshotCandidates
                     & #pendingCas .~ pendingCas
+                    & #ccr .~ ccr
         Right _ -> do     
             let builder = topDownContext ^. #payloadBuilder
             vrps     <- readIORef $ builder ^. #vrps 
@@ -305,8 +281,6 @@ validateTA appContext@AppContext{..} tal topDownContext = do
                             map (\(T2 roaPayload k) -> (k, roaPayload)) vrps 
 
             let payloads = Payloads {..}                    
-            -- The CCR walk comes later, once the shortcuts are written
-            let ccr = Nothing
             
             pure $ TopDownResult {..}
 
@@ -317,6 +291,9 @@ validateTA appContext@AppContext{..} tal topDownContext = do
         timedMetric (Proxy :: Proxy ValidationMetric) $
             vFocusOn LocationFocus (getURL $ getTaCertURL tal) $ do
                 (taCert, repos) <- taCertificateFromCache appContext tal
+                -- A TA is in a CCR when its certificate is valid, whatever is under it
+                when (isWithinValidityPeriod (topDownContext ^. #allTas . #now) (taCert ^. #payload)) $
+                    acceptTrustAnchor appContext topDownContext (getSKI taCert)
                 -- This clumsy code is to make it possible to construct topDownContext
                 -- before getting and validating the TA certificate
                 let topDownContext' = topDownContext & #verifiedResources ?~ createVerifiedResources (taCert ^. #payload)
@@ -651,8 +628,9 @@ validateManifests
     -- file_name (to detect renames), so fetch the full children map.
     tryOneMftWithShortcut meta fullCa mft = do
         mftShortcut <- fullShortcut meta
-        overlappingChildren <- manifestFullValidation appContext topDownContext fullCa mft
-                                    (Just mftShortcut) OnlyNewChildren aki
+        (overlappingChildren, ccrManifest) <- 
+            manifestFullValidation appContext topDownContext fullCa mft
+                (Just mftShortcut) OnlyNewChildren aki
 
         collectPayloads appContext topDownContext aki meta 
                     (Map.map ChildWithEntry mftShortcut.nonCrlEntries) 
@@ -661,14 +639,17 @@ validateManifests
                     (findAndValidateCrl appContext topDownContext fullCa mft aki)
                     (getResources ca)
 
+        acceptManifest appContext topDownContext aki (mftNumberOf mft) ccrManifest
+
     -- The manifest of the shortcut was accepted with warnings: validate it again,
     -- all its children too, which gives all the payloads. There's nothing left
     -- to collect from the shortcut.
     validateAgain meta mft = do
         fullCa      <- getFullCa appContext topDownContext ca
         mftShortcut <- fullShortcut meta
-        void $ manifestFullValidation appContext topDownContext fullCa mft
-                    (Just mftShortcut) AllChildren aki
+        (_, ccrManifest) <- manifestFullValidation appContext topDownContext fullCa mft
+                                (Just mftShortcut) AllChildren aki
+        acceptManifest appContext topDownContext aki (mftNumberOf mft) ccrManifest
 
     fullShortcut DB.MftShortcutMeta{..} = do
         markAsUsed topDownContext crlShortcut.key
@@ -694,6 +675,8 @@ validateManifests
                 fullCa
                 (getCrlByKey appContext crlKey)
                 (getResources ca)
+
+        acceptManifest appContext topDownContext aki manifestNumber ccrManifest
 
 
 -- Validate the manifests that the CA signed in full, falling back to the next one
@@ -721,7 +704,8 @@ tryMfts appContext topDownContext fallBackFrom ca aki mftMetas = do
 
     tryOneMft caFull mft = do
         markAsUsed topDownContext $ mft ^. #key
-        void $ manifestFullValidation appContext topDownContext caFull mft Nothing OnlyNewChildren aki
+        (_, ccrManifest) <- manifestFullValidation appContext topDownContext caFull mft Nothing OnlyNewChildren aki
+        acceptManifest appContext topDownContext aki (mftNumberOf mft) ccrManifest
         oneMoreMft >> oneMoreCrl
 
 
@@ -729,6 +713,9 @@ tryMfts appContext topDownContext fallBackFrom ca aki mftMetas = do
 -- from the cache, so that it can't be told whether the CA signed it.
 data MftCandidate = SignedMft (Keyed (Located WellStructuredMft))
                   | MissingMft MftMeta AppError
+
+mftNumberOf :: Keyed (Located WellStructuredMft) -> Serial
+mftNumberOf mft = mft.object.payload.content.mftNumber
 
 -- | Validate a manifest the given way, and fall back from it if that fails, or 
 -- if the manifest is gone from the cache. Falling back gets the error, and how
@@ -817,6 +804,9 @@ reportMftFallback AppContext {..} e mft = do
 -- and children mentioned in the manifest shortcut. Create a diff between them,
 -- run full validation only for new children (or for all of them, if asked to)
 -- and create a new manifest shortcut with updated set of children.
+--
+-- Returns the children that are on the shortcut and were not validated here,
+-- and what a CCR says about the manifest.
 manifestFullValidation :: (ValidatorIO es, Concurrent :> es) =>
                         AppContext
                         -> TopDownContext
@@ -825,7 +815,7 @@ manifestFullValidation :: (ValidatorIO es, Concurrent :> es) =>
                         -> Maybe MftShortcut
                         -> ChildrenToValidate
                         -> AKI
-                        -> Eff es [T3 Text Hash ObjectKey]
+                        -> Eff es ([T3 Text Hash ObjectKey], Maybe CcrManifest)
 manifestFullValidation
     appContext@AppContext {..}
     topDownContext@TopDownContext { allTas = AllTasTopDownContext {..}, .. }
@@ -930,6 +920,14 @@ manifestFullValidation
                 let newEntries = makeEntriesWithMap newChildren (Map.fromList childrenShortcuts)
                                     <> revokedEntries
 
+                -- It is kept in the shortcut, so with incremental validation 
+                -- it's needed whether a CCR is made or not
+                ccrManifest <- case validationAlgorithm of
+                    FullEveryIteration | not config.withCcr -> pure Nothing
+                    _ -> do
+                        size <- roTxT database $ \tx -> DB.getObjectSize tx mftKey
+                        pure $! makeCcrManifest mft size
+
                 case validationAlgorithm of
                     -- Only create shortcuts for case of incremental validation.
                     --
@@ -943,7 +941,8 @@ manifestFullValidation
                         -- warnings are reported every time.
                         hasIssues <- not . Set.null <$> thisScopeIssues
                         let aki = toAKI $ getSKI fullCa
-                        let nextMftShortcut = makeMftShortcut mftKey validMft newEntries keyedValidCrl hasIssues
+                        let nextMftShortcut = makeMftShortcut mftKey validMft newEntries keyedValidCrl 
+                                                    hasIssues ccrManifest
 
                         case shortcutWrites mftShortcut nextMftShortcut deletedKeys of
                             ReplaceShortcut -> do
@@ -962,7 +961,7 @@ manifestFullValidation
 
                     _  -> pure ()
 
-                pure $! overlappingChildren
+                pure $! overlappingChildren `seq` (overlappingChildren, ccrManifest)
 
         processChildren `recover` markAllEntriesAsUsed
 
@@ -1380,6 +1379,8 @@ validateChildObject
                     entryFor (Just InvalidCaChild) Nothing
 
                 Right (childVerifiedResources, overlclaiming) -> do
+                    acceptCaCert appContext topDownContext (toAKI $ getSKI fullCa) (getSKI childCert)
+
                     let childTopDownContext = topDownContext
                             & #verifiedResources ?~ childVerifiedResources
                             & #currentPathDepth %~ (+ 1)
@@ -1557,6 +1558,11 @@ collectPayloads
                             storeChildIfChanged childKey childData
                                 (makeChildWithIssues childKey fileName (Just InvalidCaChild))
                             appError e
+
+                -- The validity period of the certificate is checked with the CA
+                -- itself, which doesn't happen e.g. if nothing is fetched for it
+                when (isWithinValidityPeriod now caShortcut) $
+                    acceptCaCert appContext topDownContext childrenAki caShortcut.ski
 
                 let childTopDownContext = topDownContext
                         & #currentPathDepth %~ (+ 1)
