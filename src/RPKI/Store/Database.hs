@@ -60,8 +60,7 @@ module RPKI.Store.Database (
     deleteOldestVersionsIfNeeded,
     deleteStaleContent, deleteDanglingUrls,
     getAll, getMftMeta, getGbrObjects, getRtrPayloads,
-    getCcrManifest, getObjectValidity, getCertificateSkiAndValidity, getCaChildren,
-    saveCcrStates, getCcrStates,
+    getObjectSize, saveCcrStates, getCcrStates,
     storageError,
     -- * Encoding helpers (for AppSqliteStorage etc.)
     encodeSO, decodeSO,
@@ -100,7 +99,6 @@ import           Database.SQLite.Simple.QQ (sql)
 import           Database.SQLite.Simple.ToField (ToField)
 import           Data.Bits                (shiftR, (.&.))
 import qualified Data.ByteString       as BS
-import qualified Data.ByteString.Short as BSS
 
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
@@ -123,7 +121,6 @@ import           RPKI.Validation.Types
 import           RPKI.CCR                 (CcrTaState)
 
 import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest)
-import           RPKI.Parse.Internal.Common (tbsSiaExt)
 import           RPKI.AppMonad
 import           RPKI.AppState
 import           RPKI.AppTypes
@@ -167,7 +164,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 70
+currentDatabaseVersion = 71
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -186,6 +183,7 @@ data MftShortcutMeta = MftShortcutMeta
     , manifestNumber :: Serial
     , crlShortcut    :: CrlShortcut
     , hasIssues      :: Bool
+    , ccrManifest    :: Maybe CcrManifest
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -405,16 +403,12 @@ prepareObject StorableObject { object = Compressed lifecycle, storable = Storabl
     size       = case lifecycle of
                     OriginalRO (ObjectOriginal blob) _ _ _ -> Just $ Size $ fromIntegral $ BS.length blob
                     WellStructuredRO _                     -> knownSize
-    validity   = case lifecycle of
-                    OriginalRO {}        -> Nothing
-                    WellStructuredRO ro  -> Just $ effectiveValidityPeriod ro
     indexEntry = case lifecycle of
                     WellStructuredRO (CerRO c)   -> Just $ CertificateIndex (getSKI c) (getAKI c)
                     WellStructuredRO (MftRO mft) ->
                         let content@Manifest {..} = mft ^. #content
-                            sia = tbsSiaExt $ BSS.fromShort $ mft ^. #eeCert . #encoded
                         in (\aki_ -> ManifestIndex aki_ mftNumber thisTime nextTime
-                                        (manifestContentDigest content) sia) <$> getAKI mft
+                                        (manifestContentDigest content)) <$> getAKI mft
                     _                            -> Nothing
 
 
@@ -439,10 +433,9 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
         -- Replace the unparsed copy, otherwise the parsed one is never readable.
         ((objectKey, True) : _, Nothing) -> do
             execute conn
-                [sql|UPDATE objects SET type = ?, data = ?, original = NULL, world_version = ?,
-                                        not_before = ?, not_after = ?
+                [sql|UPDATE objects SET type = ?, data = ?, original = NULL, world_version = ?
                      WHERE object_key = ?|]
-                (typ, payload, wv, notBefore, notAfter, objectKey)
+                (typ, payload, wv, objectKey)
             saveIndexes objectKey
             pure objectKey
 
@@ -450,17 +443,14 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
 
         ([], _) -> do
             [Only objectKey] <- query conn
-                [sql|INSERT INTO objects(hash, type, size, not_before, not_after, data, original, world_version)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING object_key|]
-                ((hash, typ, unSize <$> size, notBefore, notAfter) :. (payload, original, wv))
+                [sql|INSERT INTO objects(hash, type, size, data, original, world_version)
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING object_key|]
+                (hash, typ, unSize <$> size, payload, original, wv)
 
             saveIndexes objectKey
             pure objectKey
   where
     typ = show objectType
-
-    notBefore = toNanoseconds . (.notBefore) <$> validity
-    notAfter  = toNanoseconds . (.notAfter)  <$> validity
 
     saveIndexes objectKey =
         case indexEntry of
@@ -468,15 +458,15 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
                 execute conn
                     [sql|INSERT OR IGNORE INTO certificates(object_key, ski, aki) VALUES (?, ?, ?)|]
                     (objectKey, ski, aki_)
-            Just (ManifestIndex aki_ mftNumber thisTime nextTime contentDigest eeSia) ->
+            Just (ManifestIndex aki_ mftNumber thisTime nextTime contentDigest) ->
                 let meta = MftMeta { key = objectKey, .. }
                     Serial mftNum = mftNumber
                 in execute conn
                     [sql|
-                        INSERT OR IGNORE INTO manifest_meta(object_key, aki, manifest_number, meta, ee_sia)
-                        VALUES (?, ?, ?, ?, ?)
+                        INSERT OR IGNORE INTO manifest_meta(object_key, aki, manifest_number, meta)
+                        VALUES (?, ?, ?, ?)
                     |]
-                    (objectKey, aki_, serialToBlob mftNum, serialiseField meta, eeSia)
+                    (objectKey, aki_, serialToBlob mftNum, serialiseField meta)
             Nothing -> pure ()
 
 
@@ -849,68 +839,14 @@ deleteMftShortcut (Tx conn) aki = liftIO $ do
     execute conn "DELETE FROM mft_shortcut_payload_children WHERE aki = ?" (Only aki)
     execute conn "DELETE FROM mft_shortcut_ca_children WHERE aki = ?" (Only aki)
 
--- | What a CCR needs of a manifest that is stored under this key: its hash, 
--- the size of its DER, its effective validity window, its `MftMeta` and the
--- value of its EE certificate's SIA extension. 
-getCcrManifest :: MonadIO m => Tx mode -> ObjectKey 
-                -> m (Maybe (Hash, Maybe Size, Maybe ValidityPeriod, MftMeta, Maybe BS.ByteString))
-getCcrManifest (Tx conn) key = liftIO $ do
-    rows <- query conn
-        [sql|
-            SELECT o.hash, o.size, o.not_before, o.not_after, m.meta, m.ee_sia
-            FROM objects o
-            JOIN manifest_meta m ON m.object_key = o.object_key
-            WHERE o.object_key = ?
-        |]
-        (Only key)
+-- | The size of the DER of the object stored under this key, `Nothing` if 
+-- it wasn't known when the object was saved, or if the object isn't there.
+getObjectSize :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe Size)
+getObjectSize (Tx conn) key = liftIO $ do
+    rows <- query conn "SELECT size FROM objects WHERE object_key = ?" (Only key)
     pure $! case rows of
-        [(hash, size, notBefore, notAfter, meta, eeSia)] ->
-            Just (hash, Size <$> size, validityOf notBefore notAfter, deserialiseField meta, eeSia)
-        _ -> Nothing
-
--- | The effective validity window of an object, `Nothing` if the object 
--- isn't there or isn't parsed.
-getObjectValidity :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe ValidityPeriod)
-getObjectValidity (Tx conn) key = liftIO $ do
-    rows <- query conn "SELECT not_before, not_after FROM objects WHERE object_key = ?" (Only key)
-    pure $! case rows of
-        [(notBefore, notAfter)] -> validityOf notBefore notAfter
-        _                       -> Nothing
-
--- | The SKI and the validity window of a certificate.
-getCertificateSkiAndValidity :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe (SKI, Maybe ValidityPeriod))
-getCertificateSkiAndValidity (Tx conn) key = liftIO $ do
-    rows <- query conn
-        [sql|
-            SELECT c.ski, o.not_before, o.not_after
-            FROM certificates c
-            JOIN objects o ON o.object_key = c.object_key
-            WHERE c.object_key = ?
-        |]
-        (Only key)
-    pure $! case rows of
-        [(ski, notBefore, notAfter)] -> Just (ski, validityOf notBefore notAfter)
-        _                            -> Nothing
-
--- | The CA certificates on the manifest of the CA with this key identifier: 
--- their SKIs, validity windows and whether they were valid when validated.
-getCaChildren :: MonadIO m => Tx mode -> AKI -> m [(SKI, Maybe ValidityPeriod, CaChildValidity)]
-getCaChildren (Tx conn) aki = liftIO $ do
-    rows <- query conn
-        [sql|
-            SELECT c.ski, o.not_before, o.not_after, cc.valid
-            FROM mft_shortcut_ca_children cc
-            JOIN certificates c ON c.object_key = cc.child_key
-            JOIN objects o      ON o.object_key = cc.child_key
-            WHERE cc.aki = ?
-        |]
-        (Only aki)
-    pure [ (ski, validityOf notBefore notAfter, caChildValidity valid) 
-         | (ski, notBefore, notAfter, valid) <- rows ]
-
-validityOf :: Maybe Int64 -> Maybe Int64 -> Maybe ValidityPeriod
-validityOf notBefore notAfter = 
-    ValidityPeriod <$> (Instant <$> notBefore) <*> (Instant <$> notAfter)
+        [Only size] -> Size <$> size
+        _           -> Nothing
 
 -- | Returns all candidates for the SKI; callers must verify signatures.
 getBySKI :: MonadIO m => Tx mode -> SKI -> m [Located WellStructuredCaCert]
@@ -1192,8 +1128,8 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
             , Just $ serialiseCompressed gbrs
             )
 
--- | The part of the CCR that the walk of each TA's shortcuts found, 
--- for the version that was just saved.
+-- | The part of the CCR that the validation of each TA found, for the 
+-- version that was just saved.
 saveCcrStates :: MonadIO m => Tx 'RW -> WorldVersion -> [(TaName, CcrTaState)] -> m ()
 saveCcrStates (Tx conn) version states = liftIO $
     executeMany conn 
