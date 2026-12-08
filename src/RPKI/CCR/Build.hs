@@ -8,6 +8,10 @@ world version in AppState changes. If validations finish faster than CCRs are
 built, the builder skips to the latest one. The files are written to
 <root>/ccr/ through a temporary file and a rename, so a reader never sees a
 partial file, and the previous CCR stays when a build fails.
+
+The manifests of a CCR are what the validation of every TA kept of its tree
+(see `acceptManifest`), stored with the payloads of the same version, so a CCR
+has the manifests that its payloads came from.
 -}
 module RPKI.CCR.Build (
     runCcrBuilder,
@@ -43,16 +47,30 @@ import           RPKI.Util                        (hashHex, sha256, decodeBase64
 
 
 -- | Build a CCR every time there's a new state of the validated cache.
+--
+-- The first one is built when the validation is settled for the first time
+-- (see 'RPKI.AppState.settled'), i.e. when something has been fetched, or at
+-- least tried, for every CA: before that a cold cache is only a part of the
+-- tree. After that a CCR is whatever the validation found, the same as the
+-- payloads are.
 runCcrBuilder :: AppContext -> IO ()
-runCcrBuilder appContext@AppContext {..} = go Nothing
+runCcrBuilder appContext@AppContext {..} = go Nothing False
   where
-    go lastBuilt = do
-        (version, payloads) <- atomically $ do
+    go lastBuilt wasSettled = do
+        (version, payloads, settled) <- atomically $ do
             world <- readTVar $ appState ^. #world
             case world of
-                Just v | Just v /= lastBuilt -> (v, ) <$> readTVar (appState ^. #validated)
-                _                           -> retry
+                Just v | Just v /= lastBuilt -> 
+                    (v, , ) <$> readTVar (appState ^. #validated) 
+                            <*> ((wasSettled ||) <$> readTVar (appState ^. #settled))
+                _ -> retry
 
+        if settled 
+            then build version payloads
+            else logInfo logger [i|Not building a CCR for #{version}: some CAs are still waiting for their first fetch.|]
+        go (Just version) settled
+
+    build version payloads = do
         (z, elapsed) <- timedMS $ IOExc.try $ buildCcr appContext version payloads
         case z of
             Left (e :: IOExc.SomeException)
@@ -66,7 +84,6 @@ runCcrBuilder appContext@AppContext {..} = go Nothing
                     gzippedSize = file ^. #gzipped . #size
                 logInfo logger $ [i|Built a CCR for #{version}, |] <>
                                  [i|#{plainSize} bytes, #{gzippedSize} gzipped, took #{elapsed}ms.|]
-        go (Just version)
 
 
 -- | Build the CCR of this version of the validated cache and write it to the disk.
@@ -77,12 +94,13 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
     (states, activeTas) <- roTxT database $ \tx ->
         (,) <$> DB.getCcrStates tx version <*> DB.getTAs tx
 
-    let walked  = Set.fromList $ map fst $ perTA states
+    let present = Set.fromList $ map fst $ perTA states
     let missing = [ taName | StorableTA { tal } <- activeTas
                            , let taName = getTaName tal
-                           , taName `Set.notMember` walked ]
+                           , taName `Set.notMember` present ]
     case missing of
-        -- A CCR without some TA's manifests would look as if the TA had vanished
+        -- A TA that hasn't been validated with `--with-ccr` yet. A CCR without
+        -- its manifests would look as if the TA had vanished.
         _ : _ -> pure $ Left [i|there's no CCR data for #{map unTaName missing} yet.|]
         []    -> do
             Now producedAt <- thisInstant
