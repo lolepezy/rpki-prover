@@ -926,7 +926,7 @@ manifestFullValidation
                     FullEveryIteration | not config.withCcr -> pure Nothing
                     _ -> do
                         size <- roTxT database $ \tx -> DB.getObjectSize tx mftKey
-                        pure $! makeCcrManifest mft size
+                        pure $! makeCcrManifest mft (manifestUri $ getCertUris fullCa) size
 
                 case validationAlgorithm of
                     -- Only create shortcuts for case of incremental validation.

@@ -70,8 +70,8 @@ data CcrManifest = CcrManifest {
         -- | Size of the manifest's DER
         size       :: Size,
         thisUpdate :: {-# UNPACK #-} Instant,
-        -- | DER of the id-ad-signedObject AccessDescriptions of the SIA of
-        -- the manifest's EE certificate
+        -- | DER of a SEQUENCE with one id-ad-signedObject AccessDescription 
+        -- of the SIA of the manifest's EE certificate (see `RPKI.CCR.ccrLocations`)
         locations  :: BSS.ShortByteString
     }
     deriving stock (Show, Eq, Ord, Generic)

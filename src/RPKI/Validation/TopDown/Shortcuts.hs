@@ -18,7 +18,7 @@ import           Data.Tuple.Strict
 
 import           RPKI.AppContext
 import           RPKI.AppTypes                    (Size)
-import           RPKI.CCR                         (signedObjectAccessDescriptions)
+import           RPKI.CCR                         (ccrLocations)
 import           RPKI.Domain
 import           RPKI.Parallel
 import           RPKI.Parse.Internal.Common       (tbsSiaExt)
@@ -101,13 +101,14 @@ makeMftShortcut key
     in MftShortcut { .. }
 
 -- | What a CCR says about the manifest, given the size of its DER, which the
--- parsed manifest doesn't have. The locations are the signed object ones of 
--- its EE certificate.
-makeCcrManifest :: WellStructuredMft -> Maybe Size -> Maybe CcrManifest
-makeCcrManifest mft knownSize = do
+-- parsed manifest doesn't have, and the manifest URI of its CA certificate. 
+-- The location is one of the signed object ones of its EE certificate, see 
+-- `ccrLocations`.
+makeCcrManifest :: WellStructuredMft -> Maybe URI -> Maybe Size -> Maybe CcrManifest
+makeCcrManifest mft manifestUri knownSize = do
     size      <- knownSize
     sia       <- tbsSiaExt $ BSS.fromShort mft.eeCert.encoded
-    locations <- BSS.toShort <$> signedObjectAccessDescriptions sia
+    locations <- BSS.toShort <$> ccrLocations (unURI <$> manifestUri) sia
     pure CcrManifest { hash = getHash mft, thisUpdate = mft.content.thisTime, .. }
 
 -- | The period in which a manifest can be used: its EE certificate has to be
