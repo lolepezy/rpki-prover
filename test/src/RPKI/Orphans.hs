@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 {-# OPTIONS_GHC -fno-warn-orphans #-}
 {-# OPTIONS_GHC -fconstraint-solver-iterations=18 #-}
 
@@ -198,12 +199,15 @@ instance (Arg (NESet.NESet a) a, Arbitrary a, Ord a) => Arbitrary (NESet.NESet a
     arbitrary = genericArbitrary
     shrink = genericShrink
 
+-- QuickCheck >= 2.17 provides this instance itself
+#if !MIN_VERSION_QuickCheck(2,17,0)
 instance Arbitrary a => Arbitrary (NonEmpty a) where
     arbitrary = do 
         x :: a    <- arbitrary 
         xs :: [a] <- arbitrary
         pure $ x :| xs
     shrink = genericShrink
+#endif
 
 instance Arbitrary AKI where
     arbitrary = AKI <$> arbitrary

@@ -17,7 +17,7 @@ import           Servant
 import           Servant.Swagger
 import           Servant.Swagger.UI
 
-import qualified Data.HashMap.Strict.InsOrd as IOMap
+import qualified Data.HashMap.Strict.InsOrd.Compat as IOMap
 
 import           RPKI.AppTypes
 import           RPKI.Domain

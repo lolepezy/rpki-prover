@@ -1,8 +1,16 @@
 packages: .
 
-with-compiler: ghc-9.10.3
+with-compiler: ghc-9.14.1
 
-allow-newer: True
+-- Only bounds that lag behind GHC 9.14 (base 4.22, template-haskell 2.24).
+-- Do not use 'all': it lets http2 pick up incompatible network-control/http-semantics.
+allow-newer:
+    strict-tuple:base
+  , cborg:base
+  , lzma:base
+  , file-embed-lzma:base
+  , file-embed-lzma:template-haskell
+  , serialise:base
 
 source-repository-package
   type: git
@@ -14,6 +22,7 @@ constraints:
     hw-ip == 2.4.2.1
   , effectful >= 2.7 && < 2.8
   , effectful-core >= 2.7 && < 2.8
-  , insert-ordered-containers == 0.2.6
-  , servant-swagger == 1.2.1
-  , swagger2 == 2.8.9
+  -- without a lower bound the solver falls back to tls-1.9/crypton-1.0 (memory-based ByteArray);
+  -- crypton-x509 >= 1.10 adds ML-DSA keys to PubKey, which needs code changes (Orphans/Store)
+  , crypton >= 1.1 && < 2
+  , crypton-x509 >= 1.9 && < 1.10

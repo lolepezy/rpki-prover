@@ -1,5 +1,7 @@
 .stack-work
 dist-newstyle
+dist-912
+dist-914
 .vscode/settings.json
 .ghci
 rpki-prover.code-workspace
