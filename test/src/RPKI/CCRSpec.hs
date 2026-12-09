@@ -37,6 +37,8 @@ ccrGroup = testGroup "CCR"
         prop_orderDoesNotMatter
     , HU.testCase "Keeps only signed object locations of an EE certificate"
         shouldKeepOnlySignedObjectLocations
+    , HU.testCase "Picks one signed object location, the CA's manifest URI first"
+        shouldPickOneSignedObjectLocation
     ]
 
 
@@ -50,11 +52,29 @@ shouldKeepOnlySignedObjectLocations = do
     let notify = BS.pack [0x30, fromIntegral (BS.length notifyUri + 12), 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x0d, 0x86, fromIntegral (BS.length notifyUri)] <> notifyUri
     let withNotify = BS.pack [0x30, fromIntegral (BS.length (BS.drop 2 signedObject) + BS.length notify)] 
                         <> BS.drop 2 signedObject <> notify
-    HU.assertEqual "Only the signed object" (Just signedObject) (signedObjectAccessDescriptions withNotify)
-    HU.assertEqual "Nothing to leave out" (Just signedObject) (signedObjectAccessDescriptions signedObject)
+    HU.assertEqual "Only the signed object" (Just signedObject) (ccrLocations Nothing withNotify)
+    HU.assertEqual "Nothing to leave out" (Just signedObject) (ccrLocations Nothing signedObject)
     HU.assertEqual "No signed object at all" Nothing 
-        (signedObjectAccessDescriptions $ BS.pack [0x30, fromIntegral (BS.length notify)] <> notify)
-    HU.assertEqual "Not DER" Nothing (signedObjectAccessDescriptions $ BS.take 10 withNotify)
+        (ccrLocations Nothing $ BS.pack [0x30, fromIntegral (BS.length notify)] <> notify)
+    HU.assertEqual "Not DER" Nothing (ccrLocations Nothing $ BS.take 10 withNotify)
+
+
+-- | rpki-client reads only one location per manifest, so of several signed 
+-- object URIs the one that is the CA's manifest URI goes into a CCR.
+shouldPickOneSignedObjectLocation :: HU.Assertion
+shouldPickOneSignedObjectLocation = do
+    let https = "https://rpki.example.net/repo/manifest.mft"
+        mirror = "rsync://mirror.example.net/repo/manifest.mft"
+        rsync  = "rsync://rpki.example.net/repo/manifest.mft"
+    let sia = signedObjectLocations [https, mirror, rsync]
+    HU.assertEqual "The CA's manifest URI" 
+        (Just $ signedObjectLocations [rsync]) (ccrLocations (Just rsync) sia)
+    HU.assertEqual "The first rsync one if the CA's isn't there" 
+        (Just $ signedObjectLocations [mirror]) (ccrLocations (Just "rsync://elsewhere.net/x.mft") sia)
+    HU.assertEqual "The first rsync one without the CA's" 
+        (Just $ signedObjectLocations [mirror]) (ccrLocations Nothing sia)
+    HU.assertEqual "The first one if none is rsync" 
+        (Just $ signedObjectLocations [https]) (ccrLocations Nothing $ signedObjectLocations [https, "https://b.net/m.mft"])
 
 
 -- | Appendix B of the draft, built from the values the draft lists for it.

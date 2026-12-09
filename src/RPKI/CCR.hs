@@ -23,7 +23,7 @@ module RPKI.CCR (
     CcrFileVariant(..),
     encodeCcr,
     signedObjectLocations,
-    signedObjectAccessDescriptions,
+    ccrLocations,
     ccrContentType
 ) where
 
@@ -286,24 +286,39 @@ signedObjectLocations uris =
         | uri <- uris ]
 
 
--- | Only the id-ad-signedObject AccessDescriptions of the value of an EE 
--- certificate's SIA extension, byte for byte, or `Nothing` if there are none
--- or it's not DER. RFC 6487 allows only those in an EE certificate, but some 
--- CAs add others (e.g. AFRINIC adds id-ad-rpkiNotify), and implementations 
--- produce the same CCR only if everything else is left out.
-signedObjectAccessDescriptions :: BS.ByteString -> Maybe BS.ByteString
-signedObjectAccessDescriptions sia = do
+-- | The `locations` of a ManifestInstance: a SEQUENCE with exactly one of the
+-- id-ad-signedObject AccessDescriptions of the SIA of the manifest's EE
+-- certificate, byte for byte, or `Nothing` if there are none or it's not DER.
+--
+-- rpki-client reads only ManifestInstances with one location and writes the
+-- first rsync signed object URI. It also rejects a manifest if that URI is not
+-- where the manifest is, i.e. the id-ad-rpkiManifest URI of its CA certificate.
+-- So the one that is the CA's manifest URI (`manifestUri`) comes first, which is
+-- the same as what rpki-client writes for every manifest it accepts. Without it,
+-- the first rsync one and then the first one of any kind.
+--
+-- Other access methods are never in it: RFC 6487 allows only id-ad-signedObject
+-- in an EE certificate, but some CAs add others (e.g. AFRINIC adds id-ad-rpkiNotify).
+ccrLocations :: Maybe Text -> BS.ByteString -> Maybe BS.ByteString
+ccrLocations manifestUri sia = do
     (0x30, content, rest) <- derElement sia
     guard $ BS.null rest
     accessDescriptions <- derElements content
-    let signedObjects = [ ad | ad <- accessDescriptions, isSignedObject ad ]
-    guard $ not $ null signedObjects
-    pure $ LBS.toStrict $ toLazyByteString $ derSequence $ map rawDer signedObjects
+    let signedObjects = [ (ad, uri) | ad <- accessDescriptions, Just uri <- [signedObjectUri ad] ]
+    chosen <- firstOf [ (== Text.encodeUtf8 u) | Just u <- [manifestUri] ] signedObjects
+            <|> firstOf [ ("rsync://" `BS.isPrefixOf`) ] signedObjects
+            <|> fst <$> List.uncons signedObjects
+    pure $ LBS.toStrict $ toLazyByteString $ derSequence [ rawDer $ fst chosen ]
   where
-    isSignedObject ad = 
-        case derElement ad of
-            Just (0x30, adContent, _) -> idAdSignedObject `BS.isPrefixOf` adContent
-            _                         -> False
+    firstOf predicates ads = 
+        List.find (\(_, uri) -> any ($ uri) predicates) ads
+
+    -- The URI of an id-ad-signedObject AccessDescription
+    signedObjectUri ad = do
+        (0x30, adContent, _) <- derElement ad
+        afterOid <- BS.stripPrefix idAdSignedObject adContent
+        (0x86, uri, _) <- derElement afterOid
+        pure uri
 
     -- Split DER into its elements
     derElements bs 

@@ -650,9 +650,9 @@ shouldDescribeManifestForCcr = do
     (Right (MftRO mft), _) <- runValidatorIO (newScopes "mft") $ prevalidateObject parsed
     let size = Size $ fromIntegral $ BS.length blob
 
-    HU.assertEqual "Without the size it can't be in a CCR" Nothing (makeCcrManifest mft Nothing)
+    HU.assertEqual "Without the size it can't be in a CCR" Nothing (makeCcrManifest mft Nothing Nothing)
 
-    Just ccrManifest <- pure $ makeCcrManifest mft (Just size)
+    Just ccrManifest <- pure $ makeCcrManifest mft Nothing (Just size)
     HU.assertEqual "The hash of the manifest" (getHash mft) ccrManifest.hash
     HU.assertEqual "The size it was given" size ccrManifest.size
     HU.assertEqual "thisUpdate of the manifest" mft.content.thisTime ccrManifest.thisUpdate
