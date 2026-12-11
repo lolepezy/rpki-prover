@@ -37,6 +37,7 @@ import           System.FilePath                  ((</>))
 import           System.Posix.Signals
 
 import           RPKI.AppState
+import           RPKI.CCR.Build                   (runCcrBuilder)
 import           RPKI.AppMonad
 import           RPKI.AppTypes
 import           RPKI.Config
@@ -128,9 +129,11 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
             withWorkflowShared appContext prometheusMetrics tals $ \workflowShared ->
                 case config ^. #proverRunMode of
                     ServerMode -> 
-                        concurrently_ 
-                            (runScheduledTasks workflowShared)
-                            (revalidate workflowShared)
+                        mapConcurrently_ id [
+                            runScheduledTasks workflowShared,
+                            revalidate workflowShared,
+                            runCcrBuilderIfConfigured
+                        ]
 
                     OneOffMode _ -> 
                         -- Scheduled jobs don't run in the one-off mode, so the things 
@@ -147,6 +150,9 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
     allTaNames = map getTaName tals
 
     revalidationInterval = config ^. typed @ValidationConfig . #revalidationInterval
+
+    runCcrBuilderIfConfigured = 
+        when (config ^. #withCcr) $ runCcrBuilder appContext
 
     checkpointPeriodically = forever $ do 
         threadDelay $ toMicroseconds $ config ^. typed @StorageConfig . #walCheckpointInterval
@@ -608,6 +614,9 @@ runValidation appContext@AppContext {..} worldVersion talsToValidate allTaNames 
 
         DB.saveValidationVersion tx worldVersion
             resultsToSave updatedValidation
+
+        DB.saveCcrStates tx worldVersion 
+            [ (ta, ccrState) | (ta, TopDownResult { ccr = Just ccrState }) <- Map.toList results ]
 
         -- We want to keep not more than certain number of latest versions in the DB,
         -- so after adding one, check if the oldest one(s) should be deleted.

@@ -517,6 +517,10 @@ schemaDDL =
             object_key    INTEGER PRIMARY KEY,
             hash          BLOB    NOT NULL UNIQUE,
             type          TEXT    NOT NULL,
+            -- Size of the object's DER, NULL when it wasn't known when saving it.
+            -- It is before the blobs on purpose: a column after a blob that spills 
+            -- onto overflow pages can cost reading those pages.
+            size          INTEGER,
             data          BLOB,
             original      BLOB,
             world_version INTEGER NOT NULL,
@@ -623,6 +627,9 @@ schemaDDL =
                     aspa        BLOB,
                     bgps        BLOB,
                     gbrs        BLOB,
+                    -- The part of the CCR that comes from the TA's tree: its manifests 
+                    -- and its TA certificate, NULL without --with-ccr
+                    ccr         BLOB,
                     PRIMARY KEY (ta_name, version)
             )
         |]

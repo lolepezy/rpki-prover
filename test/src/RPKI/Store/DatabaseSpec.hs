@@ -86,6 +86,8 @@ objectStoreGroup = testGroup "Object storage test"
         shouldNotCountTaCertificatesAsMultiLocation
     , dbTestCase "Should keep CA and payload shortcut children in their own tables"
         shouldKeepShortcutChildrenInTheirTables
+    , dbTestCase "Should store the size of an object that is saved with its bytes"
+        shouldStoreObjectSize
     ]
 
 erikStoreGroup :: TestTree
@@ -417,6 +419,36 @@ shouldNotCountTaCertificatesAsMultiLocation io = do
         (Set.singleton ordinaryKey) multi
 
 
+-- | The size of an object's DER is only known to whoever has the bytes, i.e.
+-- the fetchers, and a CCR needs it of every manifest.
+shouldStoreObjectSize :: IO DB -> HU.Assertion
+shouldStoreObjectSize io = do
+    db <- io
+    worldVersion <- instantToVersion . unNow <$> thisInstant
+    blob <- BS.readFile "test/data/afrinic_mft1.mft"
+    url <- either (HU.assertFailure . show) pure $ parseRpkiURL "rsync://host/afrinic_mft1.mft"
+    (parsed, _) <- runValidatorIO (newScopes "mft") $ readObject url (hashed blob)
+    (prevalidated, _) <- runValidatorIO (newScopes "mft") $ prevalidateObject =<< fromEither parsed
+    mft <- either (HU.assertFailure . show) pure prevalidated
+    let size = Size $ fromIntegral $ BS.length blob
+
+    -- The way a fetcher stores it, the size comes with the bytes
+    key <- rwTx db $ \tx -> 
+        DB.insertPreparedObject tx (DB.prepareLifecycle (WellStructuredRO mft) (Just size)) worldVersion
+    roTx db (\tx -> DB.getObjectSize tx key) >>= HU.assertEqual "The size it was saved with" (Just size)
+
+    -- An object that failed to parse is stored as its bytes
+    let broken = BS.take 100 blob
+    brokenKey <- rwTx db $ \tx -> 
+        DB.saveObject tx (OriginalRO (ObjectOriginal broken) mempty (U.sha256s broken) MFT) worldVersion
+    roTx db (\tx -> DB.getObjectSize tx brokenKey) >>= HU.assertEqual "The size of the bytes" (Just $ Size 100)
+
+    -- Saved without the bytes
+    cer :: CaCerObject <- QC.generate QC.arbitrary
+    cerKey <- rwTx db $ \tx -> DB.saveObject tx (WellStructuredRO $ toValidatedRpkiObject $ CerRO cer) worldVersion
+    roTx db (\tx -> DB.getObjectSize tx cerKey) >>= HU.assertEqual "The size is not known" Nothing
+
+
 -- | CA certificates go to `mft_shortcut_ca_children` together with their 
 -- validity, everything else to `mft_shortcut_payload_children`. Reads bring 
 -- both back, deletes clear both, and deleting the object cascades into both.
@@ -630,7 +662,7 @@ shouldTellWhatAFetchStored io = do
     [v1, v2, v3, v4] <- newVersions 4
 
     let insert version lifecycle = rwTx db $ \tx ->
-            DB.insertPreparedObject tx (DB.prepareLifecycle lifecycle) version
+            DB.insertPreparedObject tx (DB.prepareLifecycle lifecycle Nothing) version
         storedBy version = roTx db $ \tx -> DB.storedByFetch tx version
         wellStructured = WellStructuredRO . toValidatedRpkiObject
         unparsed o = OriginalRO (ObjectOriginal $ unStorable $ toStorable o) mempty (getHash o) (getRpkiObjectType o)

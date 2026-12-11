@@ -93,6 +93,8 @@ data PreparedObject = PreparedObject {
         payload    :: BS.ByteString,
         -- | Raw bytes, only for an object that did not make it to well-structured.
         original   :: Maybe BS.ByteString,
+        -- | Size of the object's DER, when it's known.
+        size       :: Maybe Size,
         indexEntry :: Maybe ObjectIndexEntry
     }
     deriving stock (Show, Eq, Generic)
