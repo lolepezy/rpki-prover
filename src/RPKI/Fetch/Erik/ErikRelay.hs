@@ -4,6 +4,7 @@ import           Effectful.Concurrent (Concurrent)
 import           Effectful
 import           GHC.Conc                         (getNumCapabilities)
 import           Effectful.Error.Static           (catchError, rethrowError)
+import           Effectful.Exception              (bracket)
 import           Effectful.Timeout                (Timeout)
 import           Control.Concurrent.MVar          (MVar, newMVar, withMVar)
 import           Control.Concurrent.STM           (readTVarIO)
@@ -33,7 +34,6 @@ import           UnliftIO (tryAny)
 
 import           RPKI.AppContext
 import           RPKI.AppMonad
-import           RPKI.AppMonadUtil
 import           RPKI.AppTypes
 import           RPKI.Config
 import           RPKI.Cpu                        (useAvailableCpus)
@@ -218,8 +218,8 @@ fetchErik
                                 then ExpandPartition ref.hash
                                 else FetchPartition ref ]
 
-                bracketVT
-                    (openBinaryFile preparedObjectsFile WriteMode >>= newMVar)
+                bracket
+                    (liftIO $ openBinaryFile preparedObjectsFile WriteMode >>= newMVar)
                     (\spill -> liftIO $ withMVar spill hClose)
                     (\spill -> runRelayWorkers logger relays queue (processWork spill indexScope))
 
@@ -495,7 +495,7 @@ fetchErik
     partitionDir = indexDir </> "p"
 
     withDir dir f =
-        bracketVT
-            (createDirectoryIfMissing True dir)
+        bracket
+            (liftIO $ createDirectoryIfMissing True dir)
             (\_ -> liftIO $ removeDirectoryRecursive dir)
             (\_ -> f dir)
