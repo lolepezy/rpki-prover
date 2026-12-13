@@ -412,8 +412,8 @@ getIssues s (Validations vs) = fromMaybe mempty $ Map.lookup s vs
 ------------------------------------------------
 
 class Monoid metric => MetricC metric where
-    -- lens to access the specific metric map in the total metric record    
-    metricLens :: Lens' Metrics (MetricMap metric)
+    -- | Apply a function to this metric's map in the total metric record.
+    modifyMetricMap :: (MetricMap metric -> MetricMap metric) -> Metrics -> Metrics
 
 newtype HttpStatus = HttpStatus { unHttpStatus :: Int }
     deriving stock (Eq, Ord, Generic)
@@ -509,13 +509,13 @@ data ValidationMetric = ValidationMetric {
     deriving Monoid    via GenericMonoid ValidationMetric
 
 instance MetricC RrdpMetric where
-    metricLens = #rrdpMetrics
+    modifyMetricMap f m = m { rrdpMetrics = f m.rrdpMetrics }
 
 instance MetricC TraverseMetric where
-    metricLens = #traverseMetrics
+    modifyMetricMap f m = m { traverseMetrics = f m.traverseMetrics }
 
-instance MetricC ValidationMetric where 
-    metricLens = #validationMetrics
+instance MetricC ValidationMetric where
+    modifyMetricMap f m = m { validationMetrics = f m.validationMetrics }
 
 newtype MetricMap a = MetricMap { unMetricMap :: MonoidalMap MetricScope a }
     deriving stock (Show, Eq, Ord, Generic)

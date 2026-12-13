@@ -1,5 +1,6 @@
 .stack-work
-dist-newstyle
+# cabal build directories, including per-compiler --builddir ones and their dumps
+/dist-*/
 .vscode/settings.json
 .ghci
 rpki-prover.code-workspace

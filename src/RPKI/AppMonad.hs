@@ -225,7 +225,7 @@ updateMetric :: forall metric es .
                 (metric -> metric) -> Eff es ()
 updateMetric f = do
     scopes <- askScopes
-    modifyVState (typed . metricLens %~ updateMetricInMap (scopes ^. typed) f)
+    modifyVState (typed %~ modifyMetricMap (updateMetricInMap (scopes ^. typed) f))
 
 timedMetric :: forall metric es r .
                 (ValidatorIO es,
