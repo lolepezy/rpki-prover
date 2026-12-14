@@ -22,6 +22,7 @@ import           Network.Wai                 (responseFile, responseLBS, request
 import           Network.HTTP.Types          (status200, status304, status404, status503, 
                                               hContentType, hETag, hIfNoneMatch)
 import qualified Data.ByteString             as BS
+import qualified Data.ByteString.Char8       as C8
 import qualified Data.Text.Encoding          as Text
 
 import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
@@ -250,10 +251,11 @@ serveCcr AppContext {..} variant mimeType request sendResponse
                             [(hContentType, mimeType), (hETag, etag)] (file ^. #path) Nothing
   where
     textPlain = [(hContentType, "text/plain")]
+    -- If-None-Match is a comma-separated list of ETags, e.g. "abc", "def"
     ifNoneMatch = 
-        [ BS.dropWhile (== 32) tag 
+        [ C8.dropWhile (== ' ') tag 
         | Just value <- [lookup hIfNoneMatch (requestHeaders request)]
-        , tag <- BS.split 44 value ]
+        , tag <- C8.split ',' value ]
 
 
 asMaybe :: (Eq a, Monoid a) => a -> Maybe a
