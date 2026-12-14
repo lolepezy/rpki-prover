@@ -232,8 +232,8 @@ getRoasValidatedRaw appContext version =
                                     | vrp <- roaPayloadToVrps roaPayload
                                     ]
 
--- | Serve the latest CCR file, or its gzipped copy. It is a file on the disk, 
--- so Warp does the rest: sendfile, Content-Length, HEAD and Range requests.
+-- type Application = Request -> (Response -> IO ResponseReceived) -> IO ResponseReceived
+-- That's why weird signature
 serveCcr :: AppContext -> (CcrFile -> CcrFileVariant) -> BS.ByteString -> Application
 serveCcr AppContext {..} variant mimeType request sendResponse
     | not (config ^. #withCcr) = 
