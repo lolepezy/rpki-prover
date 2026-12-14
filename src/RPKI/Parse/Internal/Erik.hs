@@ -15,6 +15,7 @@ import Data.Bifunctor
 
 import RPKI.AppMonad
 import RPKI.Domain 
+import RPKI.OID
 import RPKI.Parse.Internal.Common   
 
 import qualified RPKI.Util as U

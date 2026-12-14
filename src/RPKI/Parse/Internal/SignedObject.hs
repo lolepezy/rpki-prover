@@ -12,6 +12,7 @@ import Data.ASN1.BinaryEncoding
 
 import RPKI.AppMonad
 import RPKI.Domain
+import RPKI.OID
 import RPKI.Reporting
 import RPKI.Parse.Internal.Common
 import RPKI.Parse.Internal.Cert
