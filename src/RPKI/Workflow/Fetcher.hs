@@ -389,18 +389,6 @@ newFetcher appContext@AppContext {..} WorkflowShared { fetchers = fetchers@Fetch
             DB.saveErikRepositoryValidationStates tx [(erikRepository, validations)]
 
 
-    -- Ask for the TAs that use the repository to be revalidated, if what the 
-    -- fetch stored changes what the last validation found (see 
-    -- RPKI.Workflow.Revalidation). New manifests are compared with the manifest 
-    -- shortcuts after the fetch, i.e. as late as possible before the validation 
-    -- that uses them.
-    --
-    -- What the fetch stored is what the cache has with its world version, the 
-    -- same for the primary repository, its fallbacks and Erik relays. Also 
-    -- after a fetch that failed: it may have stored something before that.
-    --
-    -- In the one-off mode there is no next round, so every finished fetch has 
-    -- to be able to unblock the validation, whether it found anything or not.
     revalidateFor worldVersion = do
         let runMode   = config ^. #proverRunMode
             algorithm = config ^. #validationConfig . #validationAlgorithm

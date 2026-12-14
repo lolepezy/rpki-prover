@@ -159,7 +159,6 @@ runAll appContext@AppContext {..} prometheusMetrics tals = do
                 (workflowShared ^. #nextValidation) (workflowShared ^. #tasToValidate))
 
       where
-        -- `retried` are the TAs that this run validates again after a run that failed
         triggeredValidationLoop run retried = do 
             talsToValidate <- waitForTasToValidate            
             worldVersion   <- newWorldVersion            

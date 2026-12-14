@@ -169,7 +169,6 @@ library
   exposed-modules:
       RPKI.AppContext
       RPKI.AppMonad
-      RPKI.AppMonadUtil
       RPKI.AppState
       RPKI.AppTypes
       RPKI.Config

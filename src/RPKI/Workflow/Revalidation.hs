@@ -49,7 +49,8 @@ data ManifestVerdict
     -- to do: some publishers keep re-issuing manifests of CAs that have no 
     -- certificate.
     | UnknownCa
-    -- | Validation only tries the manifests that their CA signed
+    -- | Validation only tries the manifests that their CA signed, 
+    -- it is only used for logging.
     | NotSignedByCa
     -- | It lists objects that the cache doesn't have yet. It waits for the
     -- fetch that stores them, that fetch is the one to revalidate for.
