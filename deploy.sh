@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-USAGE="Usage: deploy.sh <root-directory> [--reset] [--with-validity-api] [--with-rtr]"
+USAGE="Usage: deploy.sh <root-directory> [--reset] [--with-validity-api] [--with-rtr] [--with-ccr]"
 
 BASE_ROOT="${1:?$USAGE}"
 BASE_ROOT="$(realpath "$BASE_ROOT")"
@@ -9,11 +9,13 @@ BASE_ROOT="$(realpath "$BASE_ROOT")"
 RESET=0
 WITH_VALIDITY_API=0
 WITH_RTR=0
+WITH_CCR=0
 for arg in "${@:2}"; do
     case "$arg" in
         --reset)             RESET=1 ;;
         --with-validity-api) WITH_VALIDITY_API=1 ;;
         --with-rtr)          WITH_RTR=1 ;;
+        --with-ccr)          WITH_CCR=1 ;;
         *) echo "Unknown argument: $arg" >&2; echo "$USAGE" >&2; exit 1 ;;
     esac
 done
@@ -62,6 +64,7 @@ EXTRA_FLAGS=()
 [ "$RESET" = "1" ]             && EXTRA_FLAGS+=(--reset-cache)
 [ "$WITH_VALIDITY_API" = "1" ] && EXTRA_FLAGS+=(--with-validity-api)
 [ "$WITH_RTR" = "1" ]          && EXTRA_FLAGS+=(--with-rtr --rtr-port "$RTR_PORT")
+[ "$WITH_CCR" = "1" ]          && EXTRA_FLAGS+=(--with-ccr)
 
 ./rpki-prover \
     --rpki-root-directory "$ROOT" \
