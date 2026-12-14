@@ -18,11 +18,13 @@ module RPKI.CCR.Build (
     buildCcr
 ) where
 
+import           Control.Concurrent.Async         (concurrently)
 import           Control.Concurrent.STM
 import qualified Control.Exception                as IOExc
 import           Control.Lens
 import qualified Codec.Compression.GZip           as GZip
 import qualified Data.ByteString.Lazy             as LBS
+import           Data.Foldable                    (for_)
 import           Data.Maybe                       (mapMaybe)
 import qualified Data.Set                         as Set
 import           Data.String.Interpolate.IsString
@@ -119,22 +121,28 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
   where
     ccrDirectory = configValue (config ^. #rootDirectory) </> "ccr"
 
+    -- Replace the files only when both are written, so that they change
+    -- together and stay as they are if any of the two fails.
     writeCcr producedAt bytes = do
         createDirectoryIfMissing True ccrDirectory
-        plain   <- writeAtomically "rpki.ccr" bytes
-        gzipped <- writeAtomically "rpki.ccr.gz" $ GZip.compress bytes
-        pure CcrFile {..}
+        (plain, gzipped) <- concurrently 
+                                (writeTmp "rpki.ccr" bytes) 
+                                (writeTmp "rpki.ccr.gz" $ GZip.compress bytes)
+        for_ [plain, gzipped] $ \CcrFileVariant {..} -> renameFile (tmpOf path) path
+        pure $! CcrFile {..}
 
-    writeAtomically name bytes = do
+    -- `$!` is to calculate the hash here and not to hold on to `bytes` until 
+    -- somebody needs it.
+    writeTmp name bytes = do
         let path = ccrDirectory </> name
-        let tmp  = path <> ".tmp"
-        LBS.writeFile tmp bytes
-        renameFile tmp path
-        pure CcrFileVariant {
+        LBS.writeFile (tmpOf path) bytes
+        pure $! CcrFileVariant {
                 path = path,
                 etag = Text.decodeUtf8 $ hashHex $ sha256 bytes,
                 size = LBS.length bytes
             }
+
+    tmpOf path = path <> ".tmp"
 
     routerKeysOf BGPSecPayload {..} =
         case decodeBase64 (unSPKI bgpSecSpki) ("router key SPKI" :: Text) of
