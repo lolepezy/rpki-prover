@@ -197,6 +197,7 @@ library
       RPKI.Metrics.Process
       RPKI.Metrics.Prometheus
       RPKI.Metrics.System
+      RPKI.OID
       RPKI.Orphans.Generics
       RPKI.Orphans.Json
       RPKI.Orphans.Store

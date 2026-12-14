@@ -23,13 +23,15 @@ module RPKI.CCR (
     CcrFileVariant(..),
     encodeCcr,
     signedObjectLocations,
-    ccrLocations,
-    ccrContentType
+    ccrLocations
 ) where
 
 import           Control.Applicative         ((<|>))
 import           Control.Monad               (guard)
 import           Control.DeepSeq
+import           Data.ASN1.BinaryEncoding    (DER(..))
+import           Data.ASN1.Encoding          (encodeASN1')
+import           Data.ASN1.Types             (ASN1(OID), OID)
 import           Data.Bits                   (shiftL, shiftR, (.&.), (.|.))
 import qualified Data.ByteString             as BS
 import qualified Data.ByteString.Builder     as BB
@@ -54,6 +56,7 @@ import           RPKI.AppTypes               (Size(..), WorldVersion)
 import           RPKI.Domain
 import           RPKI.Domain.Packed          (PackedVrp4(..), PackedVrp6(..))
 import           RPKI.Domain.Vrps            (sortDedup)
+import           RPKI.OID
 import           RPKI.Resources.Types
 import           RPKI.RTR.Types              (mergeAspasByCustomer)
 import           RPKI.Store.Base.Serialisation
@@ -136,10 +139,10 @@ data CcrFileVariant = CcrFileVariant {
 encodeCcr :: Ccr -> LBS.ByteString
 encodeCcr ccr =
     toLazyByteString $ derSequence [
-            rawDer ccrContentType,
+            oid id_ct_rpkiCanonicalCacheRepresentation,
             explicit 0 $ derSequence $
                 -- version is DEFAULT 0 and DER leaves out default values
-                [ rawDer sha256AlgorithmIdentifier
+                [ derSequence [ oid id_sha256 ] -- AlgorithmIdentifier with no parameters
                 , generalizedTime ccr.producedAt
                 , explicit 1 $ manifestState ccr.manifests
                 , explicit 2 $ roaPayloadState ccr.vrps
@@ -337,17 +340,10 @@ ccrLocations manifestUri sia = do
         pure (tag, BS.take contentLength afterLength, BS.drop contentLength afterLength)
 
 
--- id-ct-rpkiCanonicalCacheRepresentation, 1.2.840.113549.1.9.16.1.54
-ccrContentType :: BS.ByteString
-ccrContentType = BS.pack [0x06, 0x0b, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x10, 0x01, 0x36]
-
--- SEQUENCE { id-sha256 } with no parameters, 2.16.840.1.101.3.4.2.1
-sha256AlgorithmIdentifier :: BS.ByteString
-sha256AlgorithmIdentifier = BS.pack [0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]
-
--- id-ad-signedObject, 1.3.6.1.5.5.7.48.11
+-- DER of id-ad-signedObject. It's on the top level to encode it only once, 
+-- it's compared with the SIA of every manifest.
 idAdSignedObject :: BS.ByteString
-idAdSignedObject = BS.pack [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x0b]
+idAdSignedObject = encodeOid id_ad_signedObject
 
 
 -- DER
@@ -387,6 +383,12 @@ rawDer bs = Der (fromIntegral $ BS.length bs) (BB.byteString bs)
 
 rawLazyDer :: LBS.ByteString -> Der
 rawLazyDer bs = Der (LBS.length bs) (BB.lazyByteString bs)
+
+encodeOid :: OID -> BS.ByteString
+encodeOid o = encodeASN1' DER [OID o]
+
+oid :: OID -> Der
+oid = rawDer . encodeOid
 
 octetString :: BS.ByteString -> Der
 octetString = primitive 0x04
