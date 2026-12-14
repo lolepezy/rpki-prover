@@ -920,8 +920,6 @@ manifestFullValidation
                 let newEntries = makeEntriesWithMap newChildren (Map.fromList childrenShortcuts)
                                     <> revokedEntries
 
-                -- It is kept in the shortcut, so with incremental validation 
-                -- it's needed whether a CCR is made or not
                 ccrManifest <- case validationAlgorithm of
                     FullEveryIteration | not config.withCcr -> pure Nothing
                     _ -> do
