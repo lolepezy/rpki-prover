@@ -290,15 +290,8 @@ signedObjectLocations uris =
 -- id-ad-signedObject AccessDescriptions of the SIA of the manifest's EE
 -- certificate, byte for byte, or `Nothing` if there are none or it's not DER.
 --
--- rpki-client reads only ManifestInstances with one location and writes the
--- first rsync signed object URI. It also rejects a manifest if that URI is not
--- where the manifest is, i.e. the id-ad-rpkiManifest URI of its CA certificate.
--- So the one that is the CA's manifest URI (`manifestUri`) comes first, which is
--- the same as what rpki-client writes for every manifest it accepts. Without it,
--- the first rsync one and then the first one of any kind.
---
--- Other access methods are never in it: RFC 6487 allows only id-ad-signedObject
--- in an EE certificate, but some CAs add others (e.g. AFRINIC adds id-ad-rpkiNotify).
+-- Only one is picked up for compatibility with rpki-client, which accepts only 
+-- one location.
 ccrLocations :: Maybe Text -> BS.ByteString -> Maybe BS.ByteString
 ccrLocations manifestUri sia = do
     (0x30, content, rest) <- derElement sia
