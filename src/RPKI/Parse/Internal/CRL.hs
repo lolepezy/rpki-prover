@@ -26,7 +26,10 @@ parseCrl :: Validator es => Hashed BS.ByteString -> Eff es CrlObject
 parseCrl (Hashed bs hash') = do
     -- appError $ parseErr $ "Couldn't parse IP address extension: " <> Text.pack (show e)
     asns                   <- fromEither $ first (parseErr . U.fmtGen) $ decodeASN1' DER bs
-    (extensions, signCrlF) <- fromEither $ first (parseErr . U.convert) $ runParseASN1 getCrl asns      
+    (issuer, extensions, signCrlF) <- fromEither $ first (parseErr . U.convert) $ runParseASN1 getCrl asns      
+
+    -- https://www.rfc-editor.org/rfc/rfc6487#section-5
+    validateRpkiName "CRL issuer" issuer
 
     -- Only AKI and CRL Number extensions are allowed on RPKI CRLs.
     -- https://www.rfc-editor.org/rfc/rfc6487#section-5
@@ -71,7 +74,7 @@ parseCrl (Hashed bs hash') = do
                         Left e  -> throwParseError $ "Invalid CRL format: " <> e
                         Right c -> pure (asns, c)
 
-            let (thisUpdate, nextUpdate, extensions, revoked) = z
+            let (issuer, thisUpdate, nextUpdate, extensions, revoked) = z
 
             signatureId :: SignatureALG <- getObject
             signatureVal <- parseSignature
@@ -90,7 +93,7 @@ parseCrl (Hashed bs hash') = do
                                 signatureVal (toShortBS encoded) 
                                 crlNumber_
                                 revoked
-                    pure (extensions, mkSignCRL)            
+                    pure (issuer, extensions, mkSignCRL)            
         
         -- Reject times that `Instant` cannot represent rather than wrapping them
         makeInstant what t = 
@@ -106,14 +109,14 @@ parseCrl (Hashed bs hash') = do
             when (version /= 1) $
                 throwParseError $ "CRL version must be v2 (integer value 1), got " <> show version
             _ :: SignatureALG      <- getObject
-            _ :: DistinguishedName <- getObject
+            issuer :: DistinguishedName <- getObject
             thisUpdate      <- getNext >>= getThisUpdate
             nextUpdate      <- getNextUpdate
             revoked         <- getRevokedSerials
             _ :: Extensions <- getObject        
             extensions      <- onNextContainer (Container Context 0) $ 
                                     onNextContainer Sequence $ getMany getObject             
-            pure (thisUpdate, nextUpdate, extensions, revoked)
+            pure (issuer, thisUpdate, nextUpdate, extensions, revoked)
           where 
             getVersion (IntVal v) = pure $! fromIntegral v
             getVersion _          = throwParseError "Unexpected type for version"
