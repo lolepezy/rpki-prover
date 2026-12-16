@@ -3,7 +3,7 @@ module RPKI.Validation.TopDownSpec where
 import           Effectful
 import           Control.Concurrent.STM
 import           Control.Lens
-import           Control.Monad                    (void)
+import           Control.Monad                    (forM, void)
 
 import qualified Data.ByteString                  as BS
 import qualified Data.ByteString.Short            as BSS
@@ -24,7 +24,8 @@ import qualified Test.Tasty.HUnit                 as HU
 
 import           RPKI.AppState                    (instantToVersion)
 import           RPKI.AppMonad
-import           RPKI.AppTypes                    (WorldVersion)
+import           RPKI.AppTypes                    (Size (..), WorldVersion)
+import           RPKI.CCR                         (CcrTaState (..), ManifestInstance (..), signedObjectLocations)
 import           RPKI.Parallel                    (ClosableQueue, closeCQueue, newCQueueIO, newWorkPool)
 import           RPKI.Config                      (ValidationAlgorithm (..))
 import           RPKI.Domain
@@ -36,7 +37,8 @@ import           RPKI.Repository                  (FetchStatus (..), Publication
                                                    newRepository, rsyncPP, updateMeta')
 import qualified RPKI.Resources.IntervalContainers as IS
 import           RPKI.Resources.Types
-import           RPKI.Store.Base.Storable         (Compressed (..), Verbatim (..), serialiseField, toStorable)
+import           RPKI.Store.Base.Storable         (Compressed (..), Storable (..), Verbatim (..), 
+                                                   serialiseField, toStorable)
 import qualified RPKI.Store.SQLite                as SQLite
 import           RPKI.Store.Database              (DB)
 import qualified RPKI.Store.Database              as DB
@@ -59,14 +61,17 @@ import           RPKI.Validation.TopDown.Context
                 , Limited (..)
                 , TopDownContext
                 , acceptLeaf
+                , ccrTaState
                 , markAsUsed
                 , newAllTasTopDownContext
                 , newTopDownContext
+                , withSubordinates
                 )
 import           RPKI.Validation.TopDown.Shortcuts
                 ( MftPlan (..)
                 , MftShortcutOp
                 , ShortcutWrites (..)
+                , makeCcrManifest
                 , makeChildWithIssues
                 , manifestValidityPeriod
                 , planManifests
@@ -95,6 +100,9 @@ topDownRegressionGroup =
         , HU.testCase "Deletes the shortcut of a CA without an accepted manifest" shouldDeleteShortcutOfCaWithoutManifest
         , HU.testCase "Forces a snapshot only when no manifest can be used" shouldForceSnapshotOnlyWithoutFallback
         , HU.testCase "Tells integrity errors and the repository they are in" shouldTellIntegrityErrors
+        , HU.testCase "Tells what a CCR says about a manifest" shouldDescribeManifestForCcr
+        , HU.testCase "Gives every manifest the valid CA certificates of its issuer" shouldGiveManifestsTheirSubordinates
+        , HU.testCase "Keeps the manifest of a CA and its valid CA certificates for a CCR" shouldKeepTheTreeForCcr
         ]
 
 
@@ -511,7 +519,8 @@ shouldPlanManifests = do
             serial         = Serial 1,
             manifestNumber = Serial (fromIntegral k),
             crlShortcut    = CrlShortcut (objectKey 1000) notBefore_ notAfter_,
-            hasIssues      = False
+            hasIssues      = False,
+            ccrManifest    = Nothing
         }
 
 
@@ -632,6 +641,117 @@ shouldTellIntegrityErrors = do
         Nothing (innermostRrdpPP $ subScope PPFocus testRsyncPP scope)
 
 
+-- | What goes into the shortcut of a manifest for a CCR: its hash, thisUpdate,
+-- the signed object location of its EE certificate, and the size of its DER,
+-- which only whoever had the bytes knows.
+shouldDescribeManifestForCcr :: HU.Assertion
+shouldDescribeManifestForCcr = do
+    (Right (_, blob, parsed), _) <- runValidatorIO (newScopes "mft") $ readFixtureObject "./test/data/afrinic_mft1.mft"
+    (Right (MftRO mft), _) <- runValidatorIO (newScopes "mft") $ prevalidateObject parsed
+    let size = Size $ fromIntegral $ BS.length blob
+
+    HU.assertEqual "Without the size it can't be in a CCR" Nothing (makeCcrManifest mft Nothing Nothing)
+
+    Just ccrManifest <- pure $ makeCcrManifest mft Nothing (Just size)
+    HU.assertEqual "The hash of the manifest" (getHash mft) ccrManifest.hash
+    HU.assertEqual "The size it was given" size ccrManifest.size
+    HU.assertEqual "thisUpdate of the manifest" mft.content.thisTime ccrManifest.thisUpdate
+
+    -- SEQUENCE { SEQUENCE { id-ad-signedObject, [6] URI } }, and nothing else:
+    -- AFRINIC's EE certificates have an id-ad-rpkiNotify one as well
+    let locations = BSS.fromShort ccrManifest.locations
+        -- After the headers of the two SEQUENCEs, the OID and the header of the URI
+        uri = BS.drop (2 + 2 + 10 + 2) locations
+    HU.assertEqual "One signed object location" 
+        (signedObjectLocations [Text.pack $ map (toEnum . fromEnum) $ BS.unpack uri]) locations
+    HU.assertBool "It is the manifest" (".mft" `BS.isSuffixOf` uri)
+
+
+shouldGiveManifestsTheirSubordinates :: HU.Assertion
+shouldGiveManifestsTheirSubordinates = do
+    let ski n = SKI $ mkKI $ BS.replicate 20 n
+        aki   = toAKI . ski
+        manifest n = ManifestInstance {
+                hash           = testHash $ BS.singleton n,
+                size           = Size 2000,
+                aki            = aki n,
+                manifestNumber = Serial 1,
+                thisUpdate     = Instant 0,
+                locations      = mempty,
+                subordinates   = mempty
+            }
+    HU.assertEqual "The valid CA certificates of the issuer of each manifest"
+        [ manifest 1 & #subordinates .~ Set.fromList [ski 2, ski 3]
+        , manifest 2 ]
+        -- The issuer of the last one has no accepted manifest
+        (withSubordinates [T2 (aki 1) (ski 2), T2 (aki 1) (ski 3), T2 (aki 1) (ski 2), T2 (aki 4) (ski 5)]
+            [manifest 1, manifest 2])
+
+
+-- | With `--with-ccr` validation keeps what a CCR says about the tree: the
+-- manifest that a CA ends up with, here the one of its shortcut, and the CA
+-- certificates on it that are valid now, whether or not anything is fetched
+-- for them.
+shouldKeepTheTreeForCcr :: HU.Assertion
+shouldKeepTheTreeForCcr =
+    withIncrementalContext $ \appContext' -> do
+        db <- readTVarIO $ appContext' ^. #database
+        Now now <- thisInstant
+        let worldVersion = instantToVersion now
+            aki = AKI (mkKI "44444444444444444444")
+            ccrManifest = CcrManifest {
+                    hash       = testHash "the manifest",
+                    size       = Size 2000,
+                    thisUpdate = momentAfter now (-60),
+                    locations  = BSS.toShort $ signedObjectLocations ["rsync://host/repo/ca.mft"]
+                }
+            shortcut = shortcutMetaUntil now (momentAfter now 3600) & #ccrManifest ?~ ccrManifest
+            ski name = SKI $ mkKI $ BS.take 20 $ name <> BS.replicate 20 0x2e
+            caChildren = [ ("current", momentAfter now 3600), ("expired", momentAfter now (-60)) ]
+
+        saveShortcut appContext' aki shortcut
+        DB.rwTx db $ \tx -> do
+            rows <- forM caChildren $ \(name, notAfter_) -> do
+                key <- DB.saveObject tx (OriginalRO (ObjectOriginal name) mempty (testHash name) CER) worldVersion
+                let child = CaChild (testCaShortcut key & #ski .~ ski name
+                                                        & #notBefore .~ momentAfter now (-3600)
+                                                        & #notAfter .~ notAfter_)
+                                    (Serial 1)
+                pure $ DB.ShortcutChildRow key "child.cer" Nothing (unStorable $ toStorable $ Compressed child)
+            DB.insertMftShortcutChildren tx aki rows
+
+        let kept appContext = do
+                (topDownContext, _) <- newTestTopDownContext appContext
+                ca <- fixtureCa
+                (r, _) <- runValidatorIO (newScopes "ccr") $
+                            vFocusOn PPFocus testRsyncPP $
+                                validateManifests appContext topDownContext ca aki
+                HU.assertBool ("Validation must succeed with the shortcut: " <> show r) (isRight r)
+                ccrTaState appContext topDownContext True
+
+        kept appContext' >>= HU.assertEqual "Nothing is kept unless a CCR is made" (Nothing, 0)
+
+        let withCcr = appContext' & #config . #withCcr .~ True
+        kept withCcr >>= HU.assertEqual "The manifest of the shortcut with the CA certificate that is valid now"
+            (Just CcrTaState {
+                trustAnchor = Nothing,
+                manifests   = [ ManifestInstance {
+                        hash           = ccrManifest.hash,
+                        size           = ccrManifest.size,
+                        aki            = aki,
+                        manifestNumber = shortcut.manifestNumber,
+                        thisUpdate     = ccrManifest.thisUpdate,
+                        locations      = ccrManifest.locations,
+                        subordinates   = Set.singleton $ ski "current"
+                    } ]
+            }, 0)
+
+        -- A shortcut that doesn't have what a CCR needs
+        saveShortcut appContext' aki (shortcut & #ccrManifest .~ Nothing)
+        kept withCcr >>= HU.assertEqual "The manifest is accepted, but it can't be in a CCR"
+            (Just CcrTaState { trustAnchor = Nothing, manifests = [] }, 1)
+
+
 -- | Shortcuts are only used by incremental validation
 withIncrementalContext :: (AppContext -> IO a) -> IO a
 withIncrementalContext f =
@@ -693,7 +813,8 @@ shortcutMetaUntil now notAfter_ = DB.MftShortcutMeta {
         serial         = Serial 1,
         manifestNumber = Serial 1,
         crlShortcut    = CrlShortcut (objectKey 3) (momentAfter now (-3600)) notAfter_,
-        hasIssues      = False
+        hasIssues      = False,
+        ccrManifest    = Nothing
     }
 
 -- | A manifest of the AKI that is known, but whose object is not a manifest,
@@ -738,7 +859,8 @@ testMftShortcut entries = MftShortcut {
         serial         = Serial 1,
         manifestNumber = Serial 1,
         crlShortcut    = CrlShortcut (objectKey 101) (Instant 0) (Instant 1),
-        hasIssues      = False
+        hasIssues      = False,
+        ccrManifest    = Nothing
     }
 
 testCaShortcut :: ObjectKey -> CaShortcut

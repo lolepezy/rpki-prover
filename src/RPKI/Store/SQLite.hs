@@ -517,6 +517,10 @@ schemaDDL =
             object_key    INTEGER PRIMARY KEY,
             hash          BLOB    NOT NULL UNIQUE,
             type          TEXT    NOT NULL,
+            -- Size of the object's DER, NULL when it wasn't known when saving it.
+            -- It is before the blobs on purpose: a column after a blob that spills 
+            -- onto overflow pages can cost reading those pages.
+            size          INTEGER,
             data          BLOB,
             original      BLOB,
             world_version INTEGER NOT NULL,
@@ -613,18 +617,19 @@ schemaDDL =
         )
       |]
     , [sql|
-            CREATE TABLE IF NOT EXISTS validation_outcomes (
-                    ta_name     TEXT,
-                    version     INTEGER NOT NULL,
-                    validations BLOB,
-                    metrics     BLOB,
-                    roas        BLOB,
-                    spls        BLOB,
-                    aspa        BLOB,
-                    bgps        BLOB,
-                    gbrs        BLOB,
-                    PRIMARY KEY (ta_name, version)
-            )
+        CREATE TABLE IF NOT EXISTS validation_outcomes (
+                ta_name     TEXT,
+                version     INTEGER NOT NULL,
+                validations BLOB,
+                metrics     BLOB,
+                roas        BLOB,
+                spls        BLOB,
+                aspa        BLOB,
+                bgps        BLOB,
+                gbrs        BLOB,
+                ccr         BLOB,
+                PRIMARY KEY (ta_name, version)
+        )
         |]
     , "CREATE UNIQUE INDEX IF NOT EXISTS idx_validation_outcomes_common ON validation_outcomes(version) WHERE ta_name IS NULL"
     , "CREATE TABLE IF NOT EXISTS slurm       (key INTEGER PRIMARY KEY, value BLOB NOT NULL)"

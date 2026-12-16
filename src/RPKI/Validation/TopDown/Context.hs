@@ -7,7 +7,9 @@ module RPKI.Validation.TopDown.Context where
 
 import           Effectful
 import           Control.Concurrent.STM
-import           Control.Monad                    (unless)
+import           Control.DeepSeq                  (force)
+import           Control.Exception                (evaluate)
+import           Control.Monad                    (unless, when)
 
 import           Control.Lens hiding (children)
 
@@ -17,6 +19,7 @@ import           GHC.Generics
 
 import           Data.Foldable
 import           Data.IORef
+import qualified Data.Map.Strict                  as Map
 import           Data.Map.Monoidal.Strict         (MonoidalMap)
 import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import           Data.Set                         (Set)
@@ -29,6 +32,8 @@ import           RPKI.AppContext
 import           RPKI.AppState
 import           RPKI.AppMonad
 import           RPKI.AppTypes
+import           RPKI.CCR                         (CcrTaState (..), ManifestInstance (..))
+import           RPKI.Config
 import           RPKI.Domain
 import           RPKI.Reporting
 import           RPKI.Logging
@@ -49,9 +54,26 @@ data PayloadBuilder = PayloadBuilder {
         spls     :: IORef [SplPayload],        
         aspas    :: IORef [Aspa],
         gbrs     :: IORef [T2 Hash Gbr],
-        bgpCerts :: IORef [BGPSecPayload]
+        bgpCerts :: IORef [BGPSecPayload],
+        ccr      :: CcrBuilder
     }
     deriving stock (Generic)        
+
+-- | What a CCR (RPKI.CCR) says about the tree of a TA, apart from its 
+-- payloads. Nothing is kept here unless a CCR is made (`--with-ccr`).
+data CcrBuilder = CcrBuilder {
+        -- | The key of the TA certificate, if the certificate is valid
+        trustAnchor      :: IORef (Maybe SKI),
+        -- | The accepted manifests, i.e. the ones that the payloads come 
+        -- from, without their subordinates
+        manifests        :: IORef [ManifestInstance],
+        -- | The key of every valid CA certificate with the key of its issuer. 
+        -- That's what the subordinates of the issuer's manifest are.
+        validCaCerts     :: IORef [T2 AKI SKI],
+        -- | Accepted manifests that can't be in a CCR, see `CcrManifest`
+        skippedManifests :: IORef Int
+    }
+    deriving stock (Generic)
 
 -- Auxiliarry structure used in top-down validation. It has a lot of global variables 
 -- but it's lifetime is limited to one top-down validation run.
@@ -131,7 +153,14 @@ newPayloadBuilder = PayloadBuilder <$>
             newIORef mempty <*>
             newIORef mempty <*>
             newIORef mempty <*>
-            newIORef mempty
+            newIORef mempty <*>
+            newCcrBuilder
+  where
+    newCcrBuilder = CcrBuilder <$> 
+            newIORef Nothing <*>
+            newIORef mempty <*>
+            newIORef mempty <*>
+            newIORef 0
 
 newTopDownContext :: MonadIO m =>
                     TaName
@@ -298,11 +327,71 @@ acceptLeaf topDownContext source child = do
         FromObject   -> original counters
         FromShortcut -> shortcut counters
 
-    -- These lists live until the TA is validated, so what goes into them is 
-    -- evaluated first, not a thunk that holds on to the whole shortcut
     keep :: MonadIO m => Getting (IORef [a]) PayloadBuilder (IORef [a]) -> a -> m ()
-    keep field !a = liftIO $
-        atomicModifyIORef' (topDownContext.payloadBuilder ^. field) $ \as -> (a : as, ())
+    keep field = keepIn (topDownContext.payloadBuilder ^. field)
+
+-- The lists of payloads live until the TA is validated, so what goes into them 
+-- is evaluated first, not a thunk that holds on to the whole shortcut
+keepIn :: MonadIO m => IORef [a] -> a -> m ()
+keepIn ref !a = liftIO $ atomicModifyIORef' ref $ \as -> (a : as, ())
+
+
+-- | The manifest of the CA with this key identifier is accepted: it is the one
+-- that the children of the CA are taken from, so it is the current manifest 
+-- of the CA for a CCR. It's called once for a CA, when nothing about the 
+-- manifest can fail anymore.
+acceptManifest :: MonadIO m => 
+                AppContext -> TopDownContext -> AKI -> Serial -> Maybe CcrManifest -> m ()
+acceptManifest appContext topDownContext aki manifestNumber ccrManifest =
+    when appContext.config.withCcr $ 
+        case ccrManifest of
+            Just CcrManifest {..} -> 
+                keepIn builder.manifests ManifestInstance { subordinates = mempty, .. }
+            Nothing -> 
+                liftIO $ atomicModifyIORef' builder.skippedManifests $ \n -> (n + 1, ())
+  where
+    builder = topDownContext.payloadBuilder.ccr
+
+-- | A CA certificate with this key is valid, so the key is a subordinate of 
+-- the key of its issuer, whatever the publication point of the CA is like.
+acceptCaCert :: MonadIO m => AppContext -> TopDownContext -> AKI -> SKI -> m ()
+acceptCaCert appContext topDownContext issuer ski =
+    when appContext.config.withCcr $ 
+        keepIn topDownContext.payloadBuilder.ccr.validCaCerts (T2 issuer ski)
+
+-- | The TA certificate is valid.
+acceptTrustAnchor :: MonadIO m => AppContext -> TopDownContext -> SKI -> m ()
+acceptTrustAnchor appContext topDownContext ski =
+    when appContext.config.withCcr $ 
+        liftIO $ writeIORef topDownContext.payloadBuilder.ccr.trustAnchor (Just ski)
+
+-- | What the validation of the TA gives for a CCR, `Nothing` if no CCR is made, 
+-- and how many of the accepted manifests couldn't go there. When the payloads
+-- of the TA are not used, e.g. it failed as a whole, its manifests are not 
+-- used either.
+ccrTaState :: AppContext -> TopDownContext -> Bool -> IO (Maybe CcrTaState, Int)
+ccrTaState appContext topDownContext withManifests 
+    | not appContext.config.withCcr = pure (Nothing, 0)
+    | otherwise = do
+        trustAnchor <- readIORef builder.trustAnchor
+        manifests   <- readIORef builder.manifests
+        validCas    <- readIORef builder.validCaCerts
+        skipped     <- readIORef builder.skippedManifests
+        -- Evaluate it here: a lazy list would keep `validCas` and the builder's 
+        -- own list alive until the results of all TAs are saved.
+        manifests' <- evaluate $ force $ 
+                        if withManifests then withSubordinates validCas manifests else []
+        pure (Just CcrTaState { trustAnchor = trustAnchor, manifests = manifests' }, skipped)
+  where
+    builder = topDownContext.payloadBuilder.ccr
+
+-- | Give every manifest its subordinates: the keys of the valid CA 
+-- certificates issued by the key that issued the manifest. 
+withSubordinates :: [T2 AKI SKI] -> [ManifestInstance] -> [ManifestInstance]
+withSubordinates validCaCerts manifests =
+    [ m { subordinates = Map.findWithDefault mempty m.aki byIssuer } | m <- manifests ]
+  where
+    byIssuer = Map.fromListWith (<>) [ (issuer, Set.singleton ski) | T2 issuer ski <- validCaCerts ]
 
 oneMoreCert, oneMoreRoa, oneMoreMft, oneMoreCrl :: Validator es => Eff es ()
 oneMoreGbr, oneMoreAspa, oneMoreBgp, oneMoreSpl :: Validator es => Eff es ()

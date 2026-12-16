@@ -203,7 +203,7 @@ wellStructuredToDto = \case
     signerIdentifierFromSki (SKI (KI skiBytes)) = SignerIdentifier skiBytes
 
     signedDataContentType :: ContentType
-    signedDataContentType = ContentType [1, 2, 840, 113549, 1, 7, 2]
+    signedDataContentType = ContentType id_signedData
 
     roaDtoW :: WellStructuredCms VrpsPerAs -> RoaDto
     roaDtoW r = let

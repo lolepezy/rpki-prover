@@ -60,6 +60,7 @@ module RPKI.Store.Database (
     deleteOldestVersionsIfNeeded,
     deleteStaleContent, deleteDanglingUrls,
     getAll, getMftMeta, getGbrObjects, getRtrPayloads,
+    getObjectSize, saveCcrStates, getCcrStates,
     storageError,
     -- * Encoding helpers (for AppSqliteStorage etc.)
     encodeSO, decodeSO,
@@ -117,6 +118,7 @@ import           RPKI.Store.SQLite            (Tx(..), SqliteDB(..), TxMode(..),
 import qualified RPKI.Store.SQLite            as SQLite
 import           RPKI.Store.Types
 import           RPKI.Validation.Types
+import           RPKI.CCR                 (CcrTaState)
 
 import           RPKI.Util                (ifJustM, fmtEx, manifestContentDigest)
 import           RPKI.AppMonad
@@ -162,7 +164,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 71
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -181,6 +183,7 @@ data MftShortcutMeta = MftShortcutMeta
     , manifestNumber :: Serial
     , crlShortcut    :: CrlShortcut
     , hasIssues      :: Bool
+    , ccrManifest    :: Maybe CcrManifest
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
@@ -365,6 +368,8 @@ getLocationsByKey (Tx conn) k = liftIO $ do
         [] -> Nothing
         us -> Locations <$> toNESet us
 
+-- | Save an object without knowing the size of its DER, which only whoever 
+-- has the bytes knows: fetchers go through `prepareLifecycle`.
 saveObject :: MonadIO m
            => Tx 'RW
            -> RpkiObjectLifecycle
@@ -378,13 +383,16 @@ saveStorableObject :: MonadIO m
                 -> StorableObject (Compressed RpkiObjectLifecycle)
                 -> WorldVersion
                 -> m ObjectKey
-saveStorableObject tx so = insertPreparedObject tx (prepareObject so)
+saveStorableObject tx so = insertPreparedObject tx (prepareObject so Nothing)
 
 
 -- | Everything about storing an object that does not need the transaction.
 -- Pure, so a caller can run it on whatever thread did the parsing.
-prepareObject :: StorableObject (Compressed RpkiObjectLifecycle) -> PreparedObject
-prepareObject StorableObject { object = Compressed lifecycle, storable = Storable payload } =
+--
+-- The size of the object's DER is whatever the caller knows, the bytes of an 
+-- unparsed object are here anyway.
+prepareObject :: StorableObject (Compressed RpkiObjectLifecycle) -> Maybe Size -> PreparedObject
+prepareObject StorableObject { object = Compressed lifecycle, storable = Storable payload } knownSize =
     PreparedObject {..}
   where
     hash       = getHash lifecycle
@@ -392,6 +400,9 @@ prepareObject StorableObject { object = Compressed lifecycle, storable = Storabl
     original   = case lifecycle of
                     OriginalRO (ObjectOriginal blob) _ _ _ -> Just blob
                     WellStructuredRO _                     -> Nothing
+    size       = case lifecycle of
+                    OriginalRO (ObjectOriginal blob) _ _ _ -> Just $ Size $ fromIntegral $ BS.length blob
+                    WellStructuredRO _                     -> knownSize
     indexEntry = case lifecycle of
                     WellStructuredRO (CerRO c)   -> Just $ CertificateIndex (getSKI c) (getAKI c)
                     WellStructuredRO (MftRO mft) ->
@@ -404,8 +415,8 @@ prepareObject StorableObject { object = Compressed lifecycle, storable = Storabl
 -- | 'prepareObject' for an object that was just parsed, evaluated in full, so that 
 -- all of it, serialising and the digest of a manifest included, happens on the 
 -- thread that parsed the object and not on the DB writer.
-prepareLifecycle :: RpkiObjectLifecycle -> PreparedObject
-prepareLifecycle = force . prepareObject . toStorableObject . Compressed
+prepareLifecycle :: RpkiObjectLifecycle -> Maybe Size -> PreparedObject
+prepareLifecycle lifecycle size = force $ prepareObject (toStorableObject $ Compressed lifecycle) size
 
 
 insertPreparedObject :: MonadIO m
@@ -432,9 +443,9 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
 
         ([], _) -> do
             [Only objectKey] <- query conn
-                [sql|INSERT INTO objects(hash, type, data, original, world_version)
-                     VALUES (?, ?, ?, ?, ?) RETURNING object_key|]
-                (hash, typ, payload, original, wv)
+                [sql|INSERT INTO objects(hash, type, size, data, original, world_version)
+                     VALUES (?, ?, ?, ?, ?, ?) RETURNING object_key|]
+                (hash, typ, unSize <$> size, payload, original, wv)
 
             saveIndexes objectKey
             pure objectKey
@@ -828,6 +839,15 @@ deleteMftShortcut (Tx conn) aki = liftIO $ do
     execute conn "DELETE FROM mft_shortcut_payload_children WHERE aki = ?" (Only aki)
     execute conn "DELETE FROM mft_shortcut_ca_children WHERE aki = ?" (Only aki)
 
+-- | The size of the DER of the object stored under this key, `Nothing` if 
+-- it wasn't known when the object was saved, or if the object isn't there.
+getObjectSize :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe Size)
+getObjectSize (Tx conn) key = liftIO $ do
+    rows <- query conn "SELECT size FROM objects WHERE object_key = ?" (Only key)
+    pure $! case rows of
+        [Only size] -> Size <$> size
+        _           -> Nothing
+
 -- | Returns all candidates for the SKI; callers must verify signatures.
 getBySKI :: MonadIO m => Tx mode -> SKI -> m [Located WellStructuredCaCert]
 getBySKI tx ski = getBySKIUpTo tx ski maxBound
@@ -1107,6 +1127,18 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
             , Just $ serialiseCompressed bgpCerts
             , Just $ serialiseCompressed gbrs
             )
+
+-- | The part of the CCR that the validation of each TA found, for the 
+-- version that was just saved.
+saveCcrStates :: MonadIO m => Tx 'RW -> WorldVersion -> [(TaName, CcrTaState)] -> m ()
+saveCcrStates (Tx conn) version states = liftIO $
+    executeMany conn 
+        "UPDATE validation_outcomes SET ccr = ? WHERE ta_name = ? AND version = ?"
+        [ (serialiseCompressed state, unTaName taName, version) | (taName, state) <- states ]
+
+-- | The latest CCR part of every active TA at or before the version. 
+getCcrStates :: MonadIO m => Tx mode -> WorldVersion -> m (PerTA CcrTaState)
+getCcrStates tx = getLatestPerTA tx "ccr"
 
 deleteValidationVersion :: MonadIO m => Tx 'RW -> WorldVersion -> m ()
 deleteValidationVersion (Tx conn) worldVersion = liftIO $ do

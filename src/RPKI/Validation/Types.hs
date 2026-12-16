@@ -4,6 +4,7 @@
 module RPKI.Validation.Types where
 
 import           Data.Aeson.Types
+import qualified Data.ByteString.Short       as BSS
 import qualified Data.Map.Strict             as Map
 import           Data.Text                   (Text)
 import           Data.Tuple.Strict
@@ -13,6 +14,7 @@ import           Data.Proxy
 import           Data.Swagger hiding (url)
 
 import           RPKI.Orphans.Swagger ()
+import           RPKI.AppTypes               (Size)
 import           RPKI.Time
 import           RPKI.Domain
 import           RPKI.Repository
@@ -60,6 +62,21 @@ data CrlShortcut = CrlShortcut {
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
 
+-- | What a CCR (RPKI.CCR) says about a manifest object that its shortcut
+-- wouldn't have otherwise. With it a manifest taken from its shortcut goes 
+-- into a CCR without reading the manifest.
+data CcrManifest = CcrManifest {
+        hash       :: Hash,
+        -- | Size of the manifest's DER
+        size       :: Size,
+        thisUpdate :: {-# UNPACK #-} Instant,
+        -- | DER of a SEQUENCE with one id-ad-signedObject AccessDescription 
+        -- of the SIA of the manifest's EE certificate (see `RPKI.CCR.ccrLocations`)
+        locations  :: BSS.ShortByteString
+    }
+    deriving stock (Show, Eq, Ord, Generic)
+    deriving anyclass (TheBinary)
+
 data MftShortcut = MftShortcut { 
         key            :: {-# UNPACK #-} ObjectKey,
         nonCrlEntries  :: Map.Map ObjectKey MftEntry,
@@ -68,7 +85,11 @@ data MftShortcut = MftShortcut {
         serial         :: {-# UNPACK #-} Serial,
         manifestNumber :: {-# UNPACK #-} Serial,
         crlShortcut    :: CrlShortcut,
-        hasIssues      :: Bool
+        hasIssues      :: Bool,
+        -- | `Nothing` if the size of the manifest isn't known or its EE 
+        -- certificate has no signed object location, so that it can't be 
+        -- in a CCR
+        ccrManifest    :: Maybe CcrManifest
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)

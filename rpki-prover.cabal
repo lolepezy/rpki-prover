@@ -162,6 +162,7 @@ common shared
     , wai
     , wai-extra
     , warp
+    , zlib
     , xeno
 
 library
@@ -171,6 +172,8 @@ library
       RPKI.AppMonad
       RPKI.AppState
       RPKI.AppTypes
+      RPKI.CCR
+      RPKI.CCR.Build
       RPKI.Config
       RPKI.Cpu
       RPKI.Domain
@@ -194,6 +197,7 @@ library
       RPKI.Metrics.Process
       RPKI.Metrics.Prometheus
       RPKI.Metrics.System
+      RPKI.OID
       RPKI.Orphans.Generics
       RPKI.Orphans.Json
       RPKI.Orphans.Store
@@ -335,6 +339,7 @@ test-suite rpki-prover-test
   main-is:         Spec.hs
   other-modules:
       RPKI.AppMonadSpec
+      RPKI.CCRSpec
       RPKI.DomainSpec
       RPKI.Fetch.DirectoryTraverseSpec
       RPKI.Fetch.ErikSpec
