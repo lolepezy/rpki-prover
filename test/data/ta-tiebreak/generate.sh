@@ -21,6 +21,8 @@ cat > "$KEYS/ext.cnf" <<'EOF'
 [ req ]
 distinguished_name = dn
 prompt             = no
+# PrintableString rather than UTF8String, RFC 6487 section 4.4
+string_mask        = nombstr
 
 [ dn ]
 CN = rfc10097-test-ta
