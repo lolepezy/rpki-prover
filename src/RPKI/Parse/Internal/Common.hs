@@ -242,11 +242,11 @@ validateRpkiName :: Validator es => Text -> DistinguishedName -> Eff es ()
 validateRpkiName which (DistinguishedName elements) = do
     let unexpected = [ oid | (oid, _) <- elements, oid `notElem` [id_at_commonName, id_at_serialNumber] ]
     unless (null unexpected) $
-        invalid $ "unexpected attribute(s) " <> Text.intercalate ", " (map fmtOid unexpected)
+        invalidName $ "unexpected attribute(s) " <> Text.intercalate ", " (map fmtOid unexpected)
                 <> ", only commonName and serialNumber are allowed"
 
     case [ s | (oid, s) <- elements, oid == id_at_commonName ] of
-        []   -> invalid "commonName is missing"
+        []   -> invalidName "commonName is missing"
         [cn] -> do
             checkIsPrintableString "commonName" cn
             let len = BS.length $ getCharacterStringRawData cn
@@ -258,19 +258,19 @@ validateRpkiName which (DistinguishedName elements) = do
             --
             -- Remove it when the problem is gone
             unless (validLength len || len == hexEncodedRsaSpkiLength) $
-                invalid $ lengthProblem "commonName" len
-        _    -> invalid "duplicate commonName"
+                invalidName $ lengthProblem "commonName" len
+        _    -> invalidName "duplicate commonName"
 
     case [ s | (oid, s) <- elements, oid == id_at_serialNumber ] of
         []   -> pure ()
         [sn] -> do
             checkIsPrintableString "serialNumber" sn
             let len = BS.length $ getCharacterStringRawData sn
-            unless (validLength len) $ invalid $ lengthProblem "serialNumber" len
-        _    -> invalid "duplicate serialNumber"
+            unless (validLength len) $ invalidName $ lengthProblem "serialNumber" len
+        _    -> invalidName "duplicate serialNumber"
   where
-    invalid :: Validator es => Text -> Eff es ()
-    invalid = vError . InvalidName which
+    invalidName :: Validator es => Text -> Eff es ()
+    invalidName = vError . InvalidName which
 
     -- https://www.rfc-editor.org/rfc/rfc5280#appendix-A.
     validLength len = len >= 1 && len <= 64
@@ -286,9 +286,9 @@ validateRpkiName which (DistinguishedName elements) = do
     checkIsPrintableString :: Validator es => Text -> ASN1CharacterString -> Eff es ()
     checkIsPrintableString attr ASN1CharacterString {..} = do
         unless (characterEncoding == Printable) $
-            invalid $ attr <> " is " <> Text.pack (show characterEncoding) <> "String, must be PrintableString"
+            invalidName $ attr <> " is " <> Text.pack (show characterEncoding) <> "String, must be PrintableString"
         forM_ (List.find (not . isPrintableOctet) $ BS.unpack getCharacterStringRawData) $ \c ->
-            invalid $ attr <> " contains character " <> Text.pack (show (chr $ fromIntegral c))
+            invalidName $ attr <> " contains character " <> Text.pack (show (chr $ fromIntegral c))
                     <> " that is not allowed in PrintableString"
 
     fmtOid = Text.intercalate "." . map (Text.pack . show)
