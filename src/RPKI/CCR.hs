@@ -3,16 +3,7 @@
 
 {- | RPKI Canonical Cache Representation (CCR), draft-ietf-sidrops-rpki-ccr-11.
 
-A CCR is an unsigned CMS ContentInfo in DER describing a validated cache: the
-manifests that were valid and current, the VRPs, the ASPA payloads, the trust
-anchors and the BGPsec router keys. It is canonical: the same cache produces
-the same bytes in any implementation, so everything is sorted and
-de-duplicated here, whatever order the input comes in.
-
-DER puts the length of an element before its content, so the encoding is
-built bottom-up from elements that know their own length (`Der`). Every state
-aspect carries a SHA-256 of the DER of its list, including the list's own tag
-and length.
+TODO Update it when the RFC is published.
 -}
 module RPKI.CCR (
     ManifestInstance(..),
