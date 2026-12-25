@@ -508,7 +508,8 @@ saveSnapshot
 
                 -- Encode/compress the object here, on the parsing (async) thread,
                 -- so the single-threaded DB-writer only has to do the INSERT.
-                mkSaveObject lifecycle = SaveObject rpkiURL lifecycle (DB.prepareLifecycle lifecycle)
+                mkSaveObject lifecycle = SaveObject rpkiURL lifecycle $ 
+                    DB.prepareLifecycle lifecycle (Just $ Size $ fromIntegral $ BS.length blob)
 
     saveStorable _ (Left (e, uri)) =
         inSubLocationScope uri $ appWarn e
@@ -663,7 +664,8 @@ saveDelta appContext worldVersion repoUri notification expectedSerial deltaConte
 
                 -- Encode/compress the object here, on the parsing (async) thread,
                 -- so the single-threaded DB-writer only has to do the INSERT.
-                mkSaveObject lifecycle = SaveObject rpkiURL lifecycle (DB.prepareLifecycle lifecycle)
+                mkSaveObject lifecycle = SaveObject rpkiURL lifecycle $ 
+                    DB.prepareLifecycle lifecycle (Just $ Size $ fromIntegral $ BS.length blob)
 
     saveStorable tx r =
         case r of

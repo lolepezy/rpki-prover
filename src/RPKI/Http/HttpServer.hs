@@ -18,6 +18,12 @@ import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
+import           Network.Wai                 (responseFile, responseLBS, requestHeaders)
+import           Network.HTTP.Types          (status200, status304, status404, status503, 
+                                              hContentType, hETag, hIfNoneMatch)
+import qualified Data.ByteString             as BS
+import qualified Data.ByteString.Char8       as C8
+import qualified Data.Text.Encoding          as Text
 
 import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
 import qualified Data.Set                         as Set
@@ -35,6 +41,7 @@ import           Text.Read                        (readMaybe)
 import           RPKI.AppContext
 import           RPKI.AppTypes
 import           RPKI.AppState
+import           RPKI.CCR                (CcrFile, CcrFileVariant)
 import           RPKI.Domain
 import           RPKI.Domain.Vrps
 import           RPKI.RTR.UniqueVrps               (toUniqueVrps)
@@ -87,6 +94,9 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         aspas = getAspas_ appContext,
         bgpCerts = getBgps_ appContext,
         bgpCertsFiltered = getBGPCertsFiltered_ appContext,
+
+        ccr   = Tagged $ serveCcr appContext (^. #plain) "application/rpki-ccr",
+        ccrGz = Tagged $ serveCcr appContext (^. #gzipped) "application/rpki-ccr+gzip",
 
         slurm = getSlurm appContext,
         slurms = getAllSlurms appContext,
@@ -221,6 +231,32 @@ getRoasValidatedRaw appContext version =
                             pure $! [ VrpExtDto { vrp = toVrpDto vrp taName, .. }
                                     | vrp <- roaPayloadToVrps roaPayload
                                     ]
+
+-- type Application = Request -> (Response -> IO ResponseReceived) -> IO ResponseReceived
+-- That's why weird signature
+serveCcr :: AppContext -> (CcrFile -> CcrFileVariant) -> BS.ByteString -> Application
+serveCcr AppContext {..} variant mimeType request sendResponse
+    | not (config ^. #withCcr) = 
+        sendResponse $ responseLBS status404 textPlain "CCR is not enabled, it's enabled with --with-ccr."
+    | otherwise = 
+        readTVarIO (appState ^. #ccrFile) >>= \case
+            Nothing -> 
+                sendResponse $ responseLBS status503 textPlain "No CCR has been produced yet."
+            Just ccrFile -> do
+                let file = variant ccrFile
+                let etag = "\"" <> Text.encodeUtf8 (file ^. #etag) <> "\""
+                if etag `elem` ifNoneMatch
+                    then sendResponse $ responseLBS status304 [(hETag, etag)] ""
+                    else sendResponse $ responseFile status200 
+                            [(hContentType, mimeType), (hETag, etag)] (file ^. #path) Nothing
+  where
+    textPlain = [(hContentType, "text/plain")]
+    -- If-None-Match is a comma-separated list of ETags, e.g. "abc", "def"
+    ifNoneMatch = 
+        [ C8.dropWhile (== ' ') tag 
+        | Just value <- [lookup hIfNoneMatch (requestHeaders request)]
+        , tag <- C8.split ',' value ]
+
 
 asMaybe :: (Eq a, Monoid a) => a -> Maybe a
 asMaybe a = if mempty == a then Nothing else Just a
