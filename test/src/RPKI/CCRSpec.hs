@@ -39,6 +39,8 @@ ccrGroup = testGroup "CCR"
         shouldKeepOnlySignedObjectLocations
     , HU.testCase "Picks one signed object location, the CA's manifest URI first"
         shouldPickOneSignedObjectLocation
+    , HU.testCase "Puts a router key with several ASes into the set of each of them"
+        shouldSplitRouterKeysByAs
     ]
 
 
@@ -75,6 +77,20 @@ shouldPickOneSignedObjectLocation = do
         (Just $ signedObjectLocations [mirror]) (ccrLocations Nothing sia)
     HU.assertEqual "The first one if none is rsync" 
         (Just $ signedObjectLocations [https]) (ccrLocations Nothing $ signedObjectLocations [https, "https://b.net/m.mft"])
+
+
+-- | A router certificate can have several ASes, a CCR has its key in the 
+-- RouterKeySet of each of them.
+shouldSplitRouterKeysByAs :: HU.Assertion
+shouldSplitRouterKeysByAs = do
+    key : others <- pure draftExample.routerKeys
+    let together = draftExample { routerKeys = key { bgpSecAsns = [ASN 65542, ASN 65551] } : others }
+    let apart    = draftExample { routerKeys = key { bgpSecAsns = [ASN 65542] } 
+                                             : key { bgpSecAsns = [ASN 65551] } : others }
+    HU.assertEqual "One key with two ASes is the same as the key once per AS" 
+        (encodeCcr apart) (encodeCcr together)
+    HU.assertBool "It is in the RouterKeySet of the other AS as well" 
+        (encodeCcr together /= encodeCcr draftExample)
 
 
 -- | Appendix B of the draft, built from the values the draft lists for it.
@@ -160,12 +176,12 @@ draftExample = Ccr {
             ski "FACBD02CA47E3BD9666FCBD823B37DEDD0BCEE00"
         ],
         routerKeys = [
-            RouterKey (ASN 65542) (ski "88C5DE295A3276D69E9BB7469BD46EF972DE32AC")
-                (base64 "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE64mxtNmdKd1bxIjgWrGJutr11LDeA56L8cc1NLL/WW9RZ+rbi+G4rFSvfrEjxzRPt6tcNWpgEINq7tOR7J5dAg=="),
-            RouterKey (ASN 65542) (ski "BE16E74E10F4BDF3F8C2618B024A9457DFBF89FA")
-                (base64 "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKjqTNoxSLK3UnLMNj2AdN/5sk5SITnYWK5e/JebKlJPFFxmBrOXWQyijRQBFFus7GtLLIZBYgp4K/u8o2/D4ig=="),
-            RouterKey (ASN 65551) (ski "4602B621B017681E61EE1F4A5EFC1D02C3B46F2C")
-                (base64 "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4Xt6+dRDhjmH0QVmXlUPndJeXyzlMcsco6WkrjBf6NoX6gYahESgCm67xkBK4ZxhvCZRFWLxqH8cgT/Pgvl94w==")
+            routerKey 65542 "88C5DE295A3276D69E9BB7469BD46EF972DE32AC"
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE64mxtNmdKd1bxIjgWrGJutr11LDeA56L8cc1NLL/WW9RZ+rbi+G4rFSvfrEjxzRPt6tcNWpgEINq7tOR7J5dAg==",
+            routerKey 65542 "BE16E74E10F4BDF3F8C2618B024A9457DFBF89FA"
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEKjqTNoxSLK3UnLMNj2AdN/5sk5SITnYWK5e/JebKlJPFFxmBrOXWQyijRQBFFus7GtLLIZBYgp4K/u8o2/D4ig==",
+            routerKey 65551 "4602B621B017681E61EE1F4A5EFC1D02C3B46F2C"
+                "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4Xt6+dRDhjmH0QVmXlUPndJeXyzlMcsco6WkrjBf6NoX6gYahESgCm67xkBK4ZxhvCZRFWLxqH8cgT/Pgvl94w=="
         ]
     }
   where
@@ -180,6 +196,11 @@ draftExample = Ccr {
             locations      = BSS.toShort $ signedObjectLocations [location],
             subordinates   = Set.fromList $ map ski subordinates
         }
+
+    -- The SPKI as base64, the way BGPSecPayload keeps it
+    routerKey :: Word32 -> Text -> Text -> BGPSecPayload
+    routerKey asn keySki spki = 
+        BGPSecPayload (ski keySki) [ASN asn] (SPKI $ EncodedBase64 $ Text.encodeUtf8 spki)
 
     v4 :: Word32 -> Int -> IpPrefix
     v4 w len = Ipv4P $ mkIpv4Block w (fromIntegral len)
