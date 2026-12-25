@@ -8,7 +8,6 @@ TODO Update it when the RFC is published.
 module RPKI.CCR (
     ManifestInstance(..),
     CcrTaState(..),
-    RouterKey(..),
     Ccr(..),
     CcrFile(..),
     CcrFileVariant(..),
@@ -52,7 +51,7 @@ import           RPKI.Resources.Types
 import           RPKI.RTR.Types              (mergeAspasByCustomer)
 import           RPKI.Store.Base.Serialisation
 import           RPKI.Time
-import           RPKI.Util                   (sha256)
+import           RPKI.Util                   (decodeBase64, sha256)
 
 
 -- | A manifest that was valid and current. Everything except `subordinates`
@@ -87,15 +86,6 @@ instance Semigroup CcrTaState where
 instance Monoid CcrTaState where
     mempty = CcrTaState Nothing []
 
-data RouterKey = RouterKey {
-        asn  :: ASN,
-        ski  :: SKI,
-        -- | DER of SubjectPublicKeyInfo
-        spki :: BS.ByteString
-    }
-    deriving stock (Show, Eq, Ord, Generic)
-    deriving anyclass (TheBinary, NFData)
-
 -- | Everything that goes into a CCR, in any order and possibly with duplicates.
 data Ccr = Ccr {
         producedAt   :: Instant,
@@ -103,14 +93,13 @@ data Ccr = Ccr {
         vrps         :: Vrps,
         aspas        :: [Aspa],
         trustAnchors :: [SKI],
-        routerKeys   :: [RouterKey]
+        routerKeys   :: [BGPSecPayload]
     }
     deriving stock (Show, Eq, Generic)
 
 
--- | A CCR written to the disk, as a file and gzipped.
+-- | A CCR written to the disk, as a file and as a gzipped file.
 data CcrFile = CcrFile {
-        -- | The version of the validation it describes
         version    :: WorldVersion,
         producedAt :: Instant,
         plain      :: CcrFileVariant,
@@ -249,11 +238,21 @@ trustAnchorState skis =
 
 
 -- RouterKeyState ::= SEQUENCE { rksets, hash }
-routerKeyState :: [RouterKey] -> Der
+--
+-- One RouterKeySet per AS, a router certificate with several ASes is in each
+-- of them.
+routerKeyState :: [BGPSecPayload] -> Der
 routerKeyState keys =
     stateWithHash (derSequence $ map routerKeySet $ Map.toAscList perAsn) []
   where
-    perAsn = Map.fromListWith (<>) [ (k.asn, Set.singleton (k.ski, k.spki)) | k <- keys ]
+    -- The SPKI is kept as base64 and goes into a CCR as DER. It's always 
+    -- base64 that we made ourselves, so a key that doesn't decode can only 
+    -- be a bug: leave it out rather than write something that isn't DER.
+    perAsn = Map.fromListWith (<>) 
+        [ (asn, Set.singleton (key.bgpSecSki, spki))
+        | key <- keys
+        , Right (DecodedBase64 spki) <- [decodeBase64 (unSPKI key.bgpSecSpki) ("router key SPKI" :: Text)]
+        , asn <- key.bgpSecAsns ]
     routerKeySet (keyAsn, skiSpkis) =
         derSequence [
             asnInteger keyAsn,

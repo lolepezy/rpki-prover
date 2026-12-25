@@ -45,7 +45,7 @@ import qualified RPKI.Store.Database              as DB
 import           RPKI.Store.Types                 (StorableTA(..))
 import           RPKI.TAL                         (getTaName)
 import           RPKI.Time
-import           RPKI.Util                        (hashHex, sha256, decodeBase64)
+import           RPKI.Util                        (hashHex, sha256)
 
 
 -- | Build a CCR every time there's a new state of the validated cache.
@@ -115,7 +115,7 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
                     vrps         = allTAs vrps,
                     aspas        = Set.toList aspas,
                     trustAnchors = mapMaybe (^. #trustAnchor) taStates,
-                    routerKeys   = concatMap routerKeysOf $ Set.toList bgpSec
+                    routerKeys   = Set.toList bgpSec
                 }
             Right <$> writeCcr producedAt (encodeCcr ccr)
   where
@@ -143,8 +143,3 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
             }
 
     tmpOf path = path <> ".tmp"
-
-    routerKeysOf BGPSecPayload {..} =
-        case decodeBase64 (unSPKI bgpSecSpki) ("router key SPKI" :: Text) of
-            Left _                    -> []
-            Right (DecodedBase64 spki) -> [ RouterKey asn bgpSecSki spki | asn <- bgpSecAsns ]
