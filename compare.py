@@ -67,7 +67,6 @@ CREATE TABLE IF NOT EXISTS snap_metrics (
     valid_aspa  INTEGER,
     valid_bgp   INTEGER,
     valid_gbr   INTEGER,
-    valid_spl   INTEGER,
     error_count INTEGER,
     warn_count  INTEGER
 );
@@ -160,7 +159,7 @@ def categorise(msg: str) -> str:
 
 def aggregate_metrics(raw: dict) -> dict:
     totals = dict(valid_cert=0, valid_roa=0, valid_mft=0, valid_crl=0,
-                  valid_aspa=0, valid_bgp=0, valid_gbr=0, valid_spl=0,
+                  valid_aspa=0, valid_bgp=0, valid_gbr=0,
                   vrp_total=0)
     by_repo = ((raw.get("groupedValidations") or {}).get("byRepository") or {})
     for repo in by_repo.values():
@@ -171,7 +170,6 @@ def aggregate_metrics(raw: dict) -> dict:
         totals["valid_aspa"]  += repo.get("validAspaNumber",  0)
         totals["valid_bgp"]   += repo.get("validBgpNumber",   0)
         totals["valid_gbr"]   += repo.get("validGbrNumber",   0)
-        totals["valid_spl"]   += repo.get("validSplNumber",   0)
         totals["vrp_total"]   += repo.get("vrpCounter",       0)
     return totals
 
@@ -271,14 +269,14 @@ def store_snapshot(conn, instance_id: int, ts: str, wv: int,
     conn.execute("""
         INSERT INTO snap_metrics(snapshot_id, vrp_unique, vrp_total,
             valid_cert, valid_roa, valid_mft, valid_crl,
-            valid_aspa, valid_bgp, valid_gbr, valid_spl,
+            valid_aspa, valid_bgp, valid_gbr,
             error_count, warn_count)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
     """, (snap_id, vrp_unique, metrics_agg["vrp_total"],
           metrics_agg["valid_cert"], metrics_agg["valid_roa"],
           metrics_agg["valid_mft"], metrics_agg["valid_crl"],
           metrics_agg["valid_aspa"], metrics_agg["valid_bgp"],
-          metrics_agg["valid_gbr"], metrics_agg["valid_spl"],
+          metrics_agg["valid_gbr"],
           errors, warns))
 
     for cat, cnt in err_cats.items():

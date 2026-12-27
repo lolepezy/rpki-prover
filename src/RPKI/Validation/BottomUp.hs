@@ -190,8 +190,6 @@ validateBottomUp
                     void $ validateMft validationRFC now mft parentCert crl (Just verifiedResources)
                 RoaRO roa ->
                     void $ validateRoa validationRFC now roa parentCert crl (Just verifiedResources)
-                SplRO spl ->
-                    void $ validateSpl validationRFC now spl parentCert crl (Just verifiedResources)
                 GbrRO gbr ->
                     void $ validateGbr validationRFC now gbr parentCert crl (Just verifiedResources)
                 RscRO rsc ->

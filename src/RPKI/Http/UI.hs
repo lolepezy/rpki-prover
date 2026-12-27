@@ -239,7 +239,7 @@ validationMetricsSection grouped =
   where
     tailHeaders = do
         th "Objects"; th "ROAs"; th "Certs"; th "Manifests"; th "CRLs"
-        th "GBRs"; th "ASPAs"; th "BGP certs"; th "Prefix lists"
+        th "GBRs"; th "ASPAs"; th "BGP certs"
 
     metricTail vm = do
         numTd (objectsCount vm)
@@ -250,7 +250,6 @@ validationMetricsSection grouped =
         numTd (vm ^. #validGbrNumber)
         numTd (vm ^. #validAspaNumber)
         numTd (vm ^. #validBgpNumber)
-        numTd (vm ^. #validSplNumber)
 
     taMetricRow ta vm =
         tr $ do
@@ -287,7 +286,6 @@ objectsCount vm =
      + vm ^. #validGbrNumber
      + vm ^. #validAspaNumber
      + vm ^. #validBgpNumber
-     + vm ^. #validSplNumber
 
 
 rrdpMetricsHtml :: [RrdpRepositoryDto] -> Html

@@ -316,7 +316,7 @@ tr.total td { border-top: 2px solid var(--ink); border-bottom: none; font-weight
 
 /* Full object chain, leaf to TA, in a closed native <details>: still
    findable with the browser's own Ctrl+F, which auto-expands ancestor
-   <details> on a match. Object files (.cer/.mft/.crl/.roa/.asa/.gbr/.spl)
+   <details> on a match. Object files (.cer/.mft/.crl/.roa/.asa/.gbr)
    link to /api/object?uri=...; a bare notification.xml hop links at
    itself; the terminal TA name carries no link. */
 .path-details { margin-top: 5px; }

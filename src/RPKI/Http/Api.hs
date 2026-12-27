@@ -50,9 +50,6 @@ data API api = API {
         vrpsJsonUnique :: api :- "vrps-unique" :> QueryParam "version" Text 
                                                 :> Get '[JSON] [VrpMinimalDto],
 
-        splJson :: api :- "spls" :> QueryParam "version" Text 
-                                 :> Get '[JSON] [SplDto],
-
         aspas    :: api :- "aspa" :> QueryParam "version" Text 
                                   :> Get '[JSON] [AspaDto],
 
@@ -160,7 +157,6 @@ swaggerDoc = toSwagger (Proxy :: Proxy (ToServantApi API))
                 "List of of unique VRPs with SLURM filtering applied to it"),
 
             ("/gbrs", mempty & get ?~ jsonOn200 "List of all valid GBR objects found in repositories"),
-            ("/spls", mempty & get ?~ jsonOn200 "List of all valid Prefix List objects found in repositories"),
             ("/aspa", mempty & get ?~ jsonOn200 "List of all valid ASPA objects found in repositories"),
             ("/bgpsec", mempty & get ?~ jsonOn200 "List of all valid BGPSec certificates found in repositories"),
             ("/bgpsec-filtered", mempty & get ?~ jsonOn200 

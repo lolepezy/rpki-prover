@@ -1240,7 +1240,6 @@ shouldReadValidationOutcomePayloadQueries io = do
         expectedAspasV3 = Just $ Set.unions $ fmap (aspas . fst) expectedPerTaV3
         expectedGbrsV3 = Just $ Set.unions $ fmap (gbrs . fst) expectedPerTaV3
         expectedBgpsV3 = Just $ Set.unions $ fmap (bgpCerts . fst) expectedPerTaV3
-        expectedSplsV3 = Just $ Set.unions $ fmap (spls . fst) expectedPerTaV3
         expectedValidationsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
         expectedMetricsV3 = fmap (\(_, vs) -> vs ^. typed) expectedPerTaV3
         expectedOutcomesV3 = fmap (\(_, vs) -> (vs ^. typed, vs ^. typed)) expectedPerTaV3
@@ -1263,7 +1262,6 @@ shouldReadValidationOutcomePayloadQueries io = do
     storedAspasV3 <- roTx db $ \tx -> DB.getAspas tx worldVersion3
     storedGbrsV3 <- roTx db $ \tx -> DB.getGbrs tx worldVersion3
     storedBgpsV3 <- roTx db $ \tx -> DB.getBgps tx worldVersion3
-    storedSplsV3 <- roTx db $ \tx -> DB.getSpls tx worldVersion3
     storedValidationsV3 <- roTx db $ \tx -> DB.getValidationsPerTA tx worldVersion3
     storedMetricsV3 <- roTx db $ \tx -> DB.getMetricsPerTA tx worldVersion3
     (commonValidationsV3, commonMetricsV3, storedOutcomesV3) <-
@@ -1278,7 +1276,6 @@ shouldReadValidationOutcomePayloadQueries io = do
     HU.assertEqual "ASPAs should aggregate latest per-TA rows" expectedAspasV3 storedAspasV3
     HU.assertEqual "GBRs should aggregate latest per-TA rows" expectedGbrsV3 storedGbrsV3
     HU.assertEqual "BGP certs should aggregate latest per-TA rows" expectedBgpsV3 storedBgpsV3
-    HU.assertEqual "SPLs should aggregate latest per-TA rows" expectedSplsV3 storedSplsV3
     HU.assertEqual "Per-TA validations should use latest available rows" expectedValidationsV3 storedValidationsV3
     HU.assertEqual "Per-TA metrics should use latest available rows" expectedMetricsV3 storedMetricsV3
     HU.assertEqual "Common validations should come from the latest common row"
@@ -1647,7 +1644,6 @@ replaceAKI a = \case
     CrlRO c  -> CrlRO $ c & #aki .~ a
     MftRO c  -> MftRO $ c & #cmsPayload %~ mapCms
     RoaRO c  -> RoaRO $ c & #cmsPayload %~ mapCms
-    SplRO c  -> SplRO $ c & #cmsPayload %~ mapCms
     GbrRO c  -> GbrRO $ c & #cmsPayload %~ mapCms
     RscRO c  -> RscRO $ c & #cmsPayload %~ mapCms
     AspaRO c -> AspaRO $ c & #cmsPayload %~ mapCms
@@ -1664,7 +1660,6 @@ toValidatedRpkiObject = \case
     RoaRO roa   -> RoaRO  $ extractCms roa
     GbrRO gbr   -> GbrRO  $ extractCms gbr
     AspaRO aspa -> AspaRO $ extractCms aspa
-    SplRO spl   -> SplRO  $ extractCms spl
     BgpRO bgp   -> BgpRO  $ extractCert bgp
     RscRO rsc   -> RscRO  $ extractCms rsc
   where

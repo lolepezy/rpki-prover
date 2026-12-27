@@ -472,38 +472,6 @@ validateRoaPrefixes verifiedResources (VrpsPerAs asn v4s v6s) = do
                 unless (isInside i' (vrs ^. typed)) $
                     vError $ errorReport vrs
 
-validateSpl :: (Validator es, CaParent parent) =>
-    ValidationRFC ->
-    Now ->
-    WellStructuredSpl ->
-    parent ->
-    Validated CrlObject ->
-    Maybe (VerifiedRS PrefixesAndAsns) ->
-    Eff es (Validated WellStructuredSpl)
-validateSpl validationRFC now spl parentCert crl verifiedResources = do
-    validateCms validationRFC now spl parentCert crl verifiedResources
-
-    validateSplAsn verifiedResources spl.content
-
-    let AllResources ipv4 ipv6 _ = getResources spl
-    resourceSetMustBeEmpty ipv4 (SplNotIpResources (ipToList Ipv4P ipv4))
-    resourceSetMustBeEmpty ipv6 (SplNotIpResources (ipToList Ipv6P ipv6))
-    pure $ Validated spl
-  where
-    ipToList f = \case
-        Inherit -> []
-        RS s -> map f $ IS.toList s
-
--- | The ASN of an SPL has to be within the verified resources of its CA, 
--- the same as the prefixes of a ROA (see `validateRoaPrefixes`).
-validateSplAsn :: Validator es => Maybe (VerifiedRS PrefixesAndAsns) -> SplPayload -> Eff es ()
-validateSplAsn verifiedResources (SplPayload asn _) = 
-    for_ verifiedResources $ \(VerifiedRS vrs) -> do
-        let asns = vrs ^. typed
-        unless (isInside (AS asn) asns) $
-            vError $ SplAsnNotInResourceSet asn (IS.toList asns)
-
-
 validateGbr :: (Validator es, CaParent parent) =>
     ValidationRFC ->
     Now ->
@@ -724,9 +692,6 @@ prevalidateObject rpkiObject = do
             signingTime <- validateCmsStructure id_ct_aspa aspa
             validateAspaContent aspa
             pure $! AspaRO $ extractCMSObject signingTime aspa
-        SplRO spl -> do
-            signingTime <- validateCmsStructure id_ct_rpkiSignedPrefixList spl
-            pure $! SplRO $ extractCMSObject signingTime spl
         BgpRO bgp -> do
             validateBgpCertStructure bgp
             pure $! BgpRO $ extractCert bgp

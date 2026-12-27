@@ -22,7 +22,6 @@ import           RPKI.Store.Base.Serialisation
 
 data MftChild = CaChild CaShortcut Serial
               | RoaChild RoaShortcut Serial
-              | SplChild SplShortcut Serial
               | AspaChild AspaShortcut Serial
               | BgpSecChild BgpSecShortcut Serial
               | GbrChild GbrShortcut Serial
@@ -100,16 +99,6 @@ data RoaShortcut = RoaShortcut {
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary)
 
-data SplShortcut = SplShortcut {
-        key            :: {-# UNPACK #-} ObjectKey,        
-        splPayload     :: SplPayload,
-        notBefore      :: {-# UNPACK #-} Instant,
-        notAfter       :: {-# UNPACK #-} Instant,
-        resources      :: AllResources
-    }
-    deriving stock (Show, Eq, Ord, Generic)
-    deriving anyclass (TheBinary)
-
 data AspaShortcut = AspaShortcut {
         key            :: {-# UNPACK #-} ObjectKey,
         aspa           :: Aspa,
@@ -146,7 +135,6 @@ childValidityPeriod :: MftChild -> Maybe ValidityPeriod
 childValidityPeriod = \case
     CaChild c _     -> Just $ getValidityPeriod c
     RoaChild r _    -> Just $ getValidityPeriod r
-    SplChild s _    -> Just $ getValidityPeriod s
     AspaChild a _   -> Just $ getValidityPeriod a
     BgpSecChild b _ -> Just $ getValidityPeriod b
     GbrChild g _    -> Just $ getValidityPeriod g
@@ -164,9 +152,6 @@ instance {-# OVERLAPPING #-} WithValidityPeriod CrlShortcut where
 instance {-# OVERLAPPING #-} WithValidityPeriod RoaShortcut where
     getValidityPeriod RoaShortcut {..} = ValidityPeriod notBefore notAfter
 
-instance {-# OVERLAPPING #-} WithValidityPeriod SplShortcut where
-    getValidityPeriod SplShortcut {..} = ValidityPeriod notBefore notAfter
-
 instance {-# OVERLAPPING #-} WithValidityPeriod AspaShortcut where
     getValidityPeriod AspaShortcut {..} = ValidityPeriod notBefore notAfter
 
@@ -182,9 +167,6 @@ instance WithResources CaShortcut where
 instance WithResources RoaShortcut where
     getResources RoaShortcut { resources } = resources
 
-instance WithResources SplShortcut where
-    getResources SplShortcut { resources } = resources
-
 instance WithResources AspaShortcut where
     getResources AspaShortcut { resources } = resources
 
@@ -199,7 +181,6 @@ instance ToJSON GbrShortcut
 instance ToJSON BgpSecShortcut
 instance ToJSON AspaShortcut
 instance ToJSON RoaShortcut
-instance ToJSON SplShortcut
 
 instance ToSchema CrlShortcut
 
@@ -210,7 +191,6 @@ getMftChildSerial :: MftChild -> Maybe Serial
 getMftChildSerial = \case 
     CaChild _ serial     -> Just serial 
     RoaChild _ serial    -> Just serial 
-    SplChild _ serial    -> Just serial 
     AspaChild _ serial   -> Just serial 
     BgpSecChild _ serial -> Just serial 
     GbrChild _ serial    -> Just serial 

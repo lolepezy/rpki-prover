@@ -37,7 +37,6 @@ Issues are tracked [here](https://github.com/lolepezy/rpki-prover/issues). You c
 * Validates ASPA objects and exposes them in output
 * Support for BGPSec certificate validation and RTR
 * Support for RPKI Signed Checklists
-* Support for RPKI Prefix Lists
 * Debian/Ubuntu and RPM packages with a systemd service
 * Static binaries for Linux
 * Docker image

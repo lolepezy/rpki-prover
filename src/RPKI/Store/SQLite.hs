@@ -619,7 +619,6 @@ schemaDDL =
                     validations BLOB,
                     metrics     BLOB,
                     roas        BLOB,
-                    spls        BLOB,
                     aspa        BLOB,
                     bgps        BLOB,
                     gbrs        BLOB,

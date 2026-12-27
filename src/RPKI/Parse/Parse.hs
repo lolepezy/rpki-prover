@@ -36,7 +36,6 @@ import           RPKI.Parse.Internal.Common
 import           RPKI.Parse.Internal.CRL
 import           RPKI.Parse.Internal.MFT
 import           RPKI.Parse.Internal.ROA
-import           RPKI.Parse.Internal.SPL
 import           RPKI.Parse.Internal.GBR
 import           RPKI.Parse.Internal.RSC
 import           RPKI.Parse.Internal.Erik
@@ -55,12 +54,11 @@ rpkiObjectType = \case
     "gbr" -> Just GBR
     "sig" -> Just RSC 
     "asa" -> Just ASPA
-    "spl" -> Just SPL
     _      -> Nothing
 
 -- | Extensions of the files that can be objects, every one that `rpkiObjectType` knows
 objectExtensions :: [String]
-objectExtensions = [ "cer", "mft", "crl", "roa", "gbr", "sig", "asa", "spl" ]
+objectExtensions = [ "cer", "mft", "crl", "roa", "gbr", "sig", "asa" ]
 
 -- |
 supportedExtension :: String -> Bool
@@ -122,7 +120,6 @@ readObjectOfType objectType hashed@(Hashed bytes hash) =
 
         MFT  -> MftRO <$> parseMft hashed
         ROA  -> RoaRO <$> parseRoa hashed
-        SPL  -> SplRO <$> parseSpl hashed
         CRL  -> CrlRO <$> parseCrl hashed            
         GBR  -> GbrRO <$> parseGbr hashed            
         RSC  -> RscRO <$> parseRsc hashed

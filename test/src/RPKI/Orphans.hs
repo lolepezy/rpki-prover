@@ -258,10 +258,6 @@ instance Arbitrary Aspa where
     arbitrary = genericArbitrary
     shrink = genericShrink
 
-instance Arbitrary SplPayload where
-    arbitrary = genericArbitrary
-    shrink = genericShrink
-
 instance Arbitrary ASN where
     arbitrary = genericArbitrary
     shrink = genericShrink
@@ -672,10 +668,6 @@ instance Arbitrary Payloads where
     shrink = genericShrink
 
 instance Arbitrary Roas where
-    arbitrary = genericArbitrary
-    shrink = genericShrink
-
-instance Arbitrary SplN where
     arbitrary = genericArbitrary
     shrink = genericShrink
 
