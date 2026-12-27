@@ -46,13 +46,6 @@ makeRoaShortcut key (Validated roa) roaPayload = let
         resources = getResources roa
     in RoaChild (RoaShortcut {..}) serial
 
-makeSplShortcut :: ObjectKey -> Validated WellStructuredSpl -> SplPayload -> MftChild
-makeSplShortcut key (Validated spl) splPayload = let 
-        ValidityPeriod {..} = getValidityPeriod spl
-        serial = getSerial spl
-        resources = getResources spl
-    in SplChild (SplShortcut {..}) serial
-
 makeAspaShortcut :: ObjectKey -> Validated WellStructuredAspa -> Aspa -> MftChild
 makeAspaShortcut key (Validated aspaObject) aspa = let 
         ValidityPeriod {..} = getValidityPeriod aspaObject            

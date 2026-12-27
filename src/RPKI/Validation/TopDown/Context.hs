@@ -46,7 +46,6 @@ import           RPKI.Validation.TopDown.Shortcuts
 
 data PayloadBuilder = PayloadBuilder {
         vrps     :: IORef [T2 VrpsPerAs ObjectKey],
-        spls     :: IORef [SplPayload],        
         aspas    :: IORef [Aspa],
         gbrs     :: IORef [T2 Hash Gbr],
         bgpCerts :: IORef [BGPSecPayload]
@@ -102,10 +101,8 @@ data TopDownCounters f = TopDownCounters {
         originalCrl  :: f Int,
         shortcutCrl  :: f Int,        
         originalRoa  :: f Int,
-        originalSpl  :: f Int,
         originalAspa :: f Int,        
         shortcutRoa  :: f Int,
-        shortcutSpl  :: f Int,
         shortcutAspa :: f Int,        
         shortcutTroubled    :: f Int,
         newChildren         :: f Int,
@@ -127,7 +124,6 @@ data Limited = CanProceed | FirstToHitLimit | AlreadyReportedLimit
 
 newPayloadBuilder :: IO PayloadBuilder 
 newPayloadBuilder = PayloadBuilder <$> 
-            newIORef mempty <*>
             newIORef mempty <*>
             newIORef mempty <*>
             newIORef mempty <*>
@@ -183,12 +179,10 @@ newTopDownCounters = do
     updateMftChildren <- newIORef 0    
 
     shortcutRoa  <- newIORef 0        
-    shortcutSpl  <- newIORef 0        
     shortcutAspa <- newIORef 0            
     shortcutTroubled <- newIORef 0        
 
     originalRoa  <- newIORef 0        
-    originalSpl  <- newIORef 0        
     originalAspa <- newIORef 0        
 
     readOriginal <- newIORef 0   
@@ -274,10 +268,6 @@ acceptLeaf topDownContext source child = do
             moreVrps $ Count $ fromIntegral $ length (roaV4 r.roaPayload) + length (roaV6 r.roaPayload)
             count (.originalRoa) (.shortcutRoa)
             keep #vrps $ T2 r.roaPayload r.key
-        SplChild s _ -> do
-            oneMoreSpl
-            count (.originalSpl) (.shortcutSpl)
-            keep #spls s.splPayload
         AspaChild a _ -> do
             oneMoreAspa
             count (.originalAspa) (.shortcutAspa)
@@ -305,12 +295,11 @@ acceptLeaf topDownContext source child = do
         atomicModifyIORef' (topDownContext.payloadBuilder ^. field) $ \as -> (a : as, ())
 
 oneMoreCert, oneMoreRoa, oneMoreMft, oneMoreCrl :: Validator es => Eff es ()
-oneMoreGbr, oneMoreAspa, oneMoreBgp, oneMoreSpl :: Validator es => Eff es ()
+oneMoreGbr, oneMoreAspa, oneMoreBgp :: Validator es => Eff es ()
 oneMoreMftShort :: Validator es => Eff es ()
 
 oneMoreCert = updateMetric @ValidationMetric @_ (#validCertNumber %~ (+1))
 oneMoreRoa  = updateMetric @ValidationMetric @_ (#validRoaNumber %~ (+1))
-oneMoreSpl  = updateMetric @ValidationMetric @_ (#validSplNumber %~ (+1))
 oneMoreMft  = updateMetric @ValidationMetric @_ (#validMftNumber %~ (+1))
 oneMoreCrl  = updateMetric @ValidationMetric @_ (#validCrlNumber %~ (+1))
 oneMoreGbr  = updateMetric @ValidationMetric @_ (#validGbrNumber %~ (+1))

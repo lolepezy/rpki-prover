@@ -2,6 +2,10 @@
 
 ## Unreleased changes
 
+- Support for Signed Prefix Lists is removed, the draft isn't progressing and
+  other implementations have dropped it as well: `.spl` files aren't fetched
+  or validated, and there is no `/api/spls` and no `validSplNumber` in the
+  metrics anymore. The cache is dropped and filled again after the upgrade.
 - RTR over TLS (#145), set up like in Routinator: `--rtr-tls-port` starts a
   TLS listener with the certificate chain from `--rtr-tls-cert` and the key
   from `--rtr-tls-key`. `--rtr-tls-address` can be given several times like

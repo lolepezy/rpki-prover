@@ -380,17 +380,11 @@ toValidationMessage = \case
       AspaAsNotOnEECert customer eeAsns -> 
         [i|Customer ASN (#{customer}) is not in the EE certificate AS set (#{eeAsns}).|]            
     
-      SplAsnNotInResourceSet asn asns ->
-        [i|#{asn} is not in the EE certificate AS set (#{asns}).|]      
-
       BGPCertAsnsNotInResourceSet asns caAsns ->
         [i|BGPSec certificate ASNs #{asns} are not in the resources of its CA (#{caAsns}).|]
 
       BGPCertTooManyASNs asnCount limit -> 
         [i|BGPSec certificate declares #{asnCount} ASNs, more than the limit of #{limit}.|]
-
-      SplNotIpResources prefixes -> 
-        [i|Prefix list must not have IP resources on its EE certificate, but has #{prefixes}.|]
 
       InvalidCMSVersion v ->
         [i|Invalid CMS SignedData.version #{v}, expected 3.|]

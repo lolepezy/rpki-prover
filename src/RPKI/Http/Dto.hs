@@ -165,7 +165,6 @@ wellStructuredToDto = \case
     -- CMS-based minimized objects still carry enough information for payload DTOs.
     MftRO m  -> ManifestD $ mkCmsObjectContent m $ manifestDtoV m
     RoaRO r  -> ROAD $ mkCmsObjectContent r $ roaDtoW r
-    SplRO s  -> SPLD $ mkCmsObjectContent s $ splDtoW s
     GbrRO g  -> GBRD $ mkCmsObjectContent g $ gbrToDto $ g.content
     RscRO r  -> RSCD $ mkCmsObjectContent r $ rscDtoW r
     AspaRO a -> ASPAD $ mkCmsObjectContent a $ aspaToDto $ a.content
@@ -211,11 +210,6 @@ wellStructuredToDto = \case
             prefixes = map (\(Vrp4 p l) -> RoaPrefixDto (Ipv4P p) l) v4s
                     <> map (\(Vrp6 p l) -> RoaPrefixDto (Ipv6P p) l) v6s
         in RoaDto {..}
-
-    splDtoW :: WellStructuredCms SplPayload -> SplPayloadDto
-    splDtoW r = let
-            SplPayload asn prefixes = r.content
-        in SplPayloadDto {..}
 
     crlDtoW :: CrlObject -> CrlDto
     crlDtoW CrlObject {..} = let

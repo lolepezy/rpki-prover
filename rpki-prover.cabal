@@ -209,7 +209,6 @@ library
       RPKI.Parse.Internal.ROA
       RPKI.Parse.Internal.RSC
       RPKI.Parse.Internal.SignedObject
-      RPKI.Parse.Internal.SPL
       RPKI.Parse.Parse
       RPKI.Reporting
       RPKI.Repository

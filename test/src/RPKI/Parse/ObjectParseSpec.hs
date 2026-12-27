@@ -12,7 +12,6 @@ import           RPKI.Resources.Types
 import           RPKI.Reporting
 import           RPKI.Parse.Parse
 import           RPKI.Parse.Internal.Aspa
-import           RPKI.Parse.Internal.SPL
 import           RPKI.Validation.ObjectValidation (prevalidateObject)
 
 import           Test.Tasty
@@ -30,7 +29,6 @@ objectParseSpec = testGroup "Unit tests for object parsing" [
     shoudlParseBGPSec,
     shouldParseAspa1,
     shouldParseAspa2,
-    shouldParseSpl,
     prevalidationSpec,
     filenameToObjectTypeSpec,
     objectExtensionsSpec,
@@ -51,7 +49,6 @@ prevalidationSpec = testGroup "Prevalidation of real objects"
     [ shouldPrevalidate "test/data/afrinic_mft1.mft"                MFT
     , shouldPrevalidate "test/data/afrinic_mft2.mft"                MFT
     , shouldPrevalidate "test/data/AS204325.asa"                    ASPA
-    , shouldPrevalidate "test/data/9X0AhXWTJDl8lJhfOwvnac-42CA.spl" SPL
     , shouldPrevalidate "test/data/ClF4YOBviAEnwFokhNG1NXBZjEA.gbr" GBR
     , shouldPrevalidate "test/data/VZgMGXDlMc_DQX3QkQKbaQ0K8vM.gbr" GBR
     , shouldPrevalidate "test/data/checklist.sig"                   RSC
@@ -120,14 +117,6 @@ shouldParseAspa2 = HU.testCase "Should not parse an ASPA object" $ do
              HU.assertEqual "Wrong outcome" s "Couldn't parse embedded ASN1 stream: Wrong provider AS (Start Sequence)"
         _ -> HU.assertFailure $ "Expected a parse error, but got something else" <> show x
 
-shouldParseSpl = HU.testCase "Should parse an SPL object" $ do        
-    bs <- BS.readFile "test/data/9X0AhXWTJDl8lJhfOwvnac-42CA.spl"
-    let (Right splObject, _) = runValidatorPure (newScopes "parse") $ parseSpl (hashed bs)
-
-    let SplPayload asn prefixes = getCMSContent $ cmsPayload splObject
-    HU.assertEqual "Wrong ASN" asn (ASN 15562)
-    HU.assertEqual "Wrong prefix list length" (length prefixes) 23    
-
 shouldParseErikIndex :: TestTree
 shouldParseErikIndex = HU.testCase "Should parse an Erik index" $ do        
     bs <- BS.readFile "test/data/erik/ca.rg.net"
@@ -175,7 +164,7 @@ filenameToObjectTypeSpec = testGroup "Filename to object type mapping" [
     check "foo.gbr"                    (Just GBR),
     check "foo.sig"                    (Just RSC),
     check "foo.asa"                    (Just ASPA),
-    check "foo.spl"                    (Just SPL),
+    check "foo.spl"                    Nothing,
     check "foo.CER"                    Nothing,
     check "foo.MFT"                    Nothing,
     check "foo.Cer"                    Nothing,

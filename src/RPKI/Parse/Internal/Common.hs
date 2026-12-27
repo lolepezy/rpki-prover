@@ -66,7 +66,7 @@ id_authorityKeyId = [2, 5, 29, 35]
 id_crlNumber      = [2, 5, 29, 20]
 
 id_pkcs9, id_contentType, id_messageDigest, id_signingTime, id_binarySigningTime :: OID
-id_sha256, id_sha512, id_ct_signedChecklist, id_ct_aspa, id_ct_rpkiSignedPrefixList :: OID
+id_sha256, id_sha512, id_ct_signedChecklist, id_ct_aspa :: OID
 id_signedData, id_ct_rpkiManifest, id_ct_routeOriginAuthz, id_ct_rpkiGhostbusters :: OID
 id_ct_rpkiErikIndex, id_ct_rpkiErikPartition, id_ct_rpkiErikSegmentIndex :: OID
 
@@ -86,7 +86,6 @@ id_ct_routeOriginAuthz     = id_pkcs9 <> [16, 1, 24]   -- RFC 9582
 id_ct_rpkiGhostbusters     = id_pkcs9 <> [16, 1, 35]   -- RFC 6493
 id_ct_signedChecklist      = id_pkcs9 <> [16, 1, 48]   -- RFC 9323
 id_ct_aspa                 = id_pkcs9 <> [16, 1, 49]
-id_ct_rpkiSignedPrefixList = id_pkcs9 <> [16, 1, 51]
 id_ct_rpkiErikIndex        = id_pkcs9 <> [16, 1, 55]
 id_ct_rpkiErikPartition    = id_pkcs9 <> [16, 1, 56]
 -- Temporary OID

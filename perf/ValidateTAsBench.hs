@@ -291,8 +291,7 @@ dumpResults dir AppContext {..} worldVersion results = do
         | (ta, r) <- tas
         , (k, vrps) <- MonoidalMap.toList $ unRoas $ r ^. #payloads . #roas ]
     writeLines "payloads.txt" $ concat
-        [ [ line [ta, "spl",    show x] | x <- Set.toList $ r ^. #payloads . #spls ] <>
-          [ line [ta, "aspa",   show x] | x <- Set.toList $ r ^. #payloads . #aspas ] <>
+        [ [ line [ta, "aspa",   show x] | x <- Set.toList $ r ^. #payloads . #aspas ] <>
           [ line [ta, "gbr",    show x] | x <- Set.toList $ r ^. #payloads . #gbrs ] <>
           [ line [ta, "bgpsec", show x] | x <- Set.toList $ r ^. #payloads . #bgpCerts ]
         | (ta, r) <- tas ]

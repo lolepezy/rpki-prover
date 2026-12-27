@@ -156,7 +156,6 @@ instance ToSchema Locations where
     declareNamedSchema _ = declareNamedSchema (Proxy :: Proxy Text)
 
 instance ToSchema Vrp
-instance ToSchema SplPayload
 instance ToSchema Gbr where
     declareNamedSchema _ = declareNamedSchema (Proxy :: Proxy Text)
 

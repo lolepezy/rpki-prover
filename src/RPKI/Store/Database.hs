@@ -40,7 +40,7 @@ module RPKI.Store.Database (
     versionsBackwards, previousVersion, getLatestVersion,
     getValidationsPerTA, getMetricsPerTA, getCommonMetrics, getCommonValidations,
     getValidationOutcomes,
-    getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps, getSpls,
+    getVrps, getVrpsForTA, getRoas, getAspas, getGbrs, getBgps,
     saveValidationVersion, deleteValidationVersion,
     saveSlurm, getSlurm, addCommonValidations, getLatestVersions,
     updateRrdpMeta, updateRrdpMetaM,
@@ -162,7 +162,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 69
+currentDatabaseVersion = 70
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -1065,9 +1065,6 @@ getGbrs tx version = Just <$> getLatestAcrossTAs tx "gbrs" version
 getBgps :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set BGPSecPayload))
 getBgps tx version = Just <$> getLatestAcrossTAs tx "bgps" version
 
-getSpls :: MonadIO m => Tx mode -> WorldVersion -> m (Maybe (Set.Set SplN))
-getSpls tx version = Just <$> getLatestAcrossTAs tx "spls" version
-
 saveValidationVersion :: MonadIO m
                       => Tx 'RW
                       -> WorldVersion
@@ -1081,8 +1078,8 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
     execute conn
         [sql|
             INSERT OR REPLACE INTO validation_outcomes
-                (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-            VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
+                (ta_name, version, validations, metrics, roas, aspa, bgps, gbrs)
+            VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL)
         |]
         ( Nothing :: Maybe Text
         , validatedBy
@@ -1094,15 +1091,14 @@ saveValidationVersion (Tx conn) validatedBy results commonVS =
         execute conn
             [sql|
                 INSERT OR REPLACE INTO validation_outcomes
-                    (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (ta_name, version, validations, metrics, roas, aspa, bgps, gbrs)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             |]
             ( Just $ unTaName taName
             , validatedBy
             , Just $ serialiseCompressed (vs ^. typed @Validations)
             , Just $ serialiseCompressed (vs ^. typed @Metrics)
             , Just $ serialiseCompressed roas
-            , Just $ serialiseCompressed spls
             , Just $ serialiseCompressed aspas
             , Just $ serialiseCompressed bgpCerts
             , Just $ serialiseCompressed gbrs
@@ -1137,8 +1133,8 @@ addCommonValidations (Tx conn) version vs = liftIO $ do
         [] -> execute conn
                 [sql|
                     INSERT INTO validation_outcomes
-                        (ta_name, version, validations, metrics, roas, spls, aspa, bgps, gbrs)
-                    VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)
+                        (ta_name, version, validations, metrics, roas, aspa, bgps, gbrs)
+                    VALUES (NULL, ?, ?, ?, NULL, NULL, NULL, NULL)
                 |]
                 (version, newValidations, newMetrics)
         _  -> execute conn

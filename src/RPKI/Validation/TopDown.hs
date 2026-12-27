@@ -254,11 +254,6 @@ validateTA appContext@AppContext{..} tal topDownContext = do
             gbrs     <- fmap Set.fromList $ readIORef $ builder ^. #gbrs 
             bgpCerts <- fmap Set.fromList $ readIORef $ builder ^. #bgpCerts    
 
-            splPayloads <- readIORef $ builder ^. #spls            
-            let spls = Set.fromList [ SplN asn prefix | 
-                                      SplPayload asn prefixes <- splPayloads, 
-                                      prefix <- prefixes ]
-
             let roas = Roas $ MonoidalMap.fromList $ 
                             map (\(T2 roaPayload k) -> (k, roaPayload)) vrps 
 
@@ -1271,10 +1266,6 @@ validateChildObject
             validRoa <- validateRoa validationRFC now roa fullCa.payload validCrl verifiedResources
             pure $! makeRoaShortcut childKey validRoa roa.content
 
-        SplRO spl -> validLeaf $ do
-            validSpl <- validateSpl validationRFC now spl fullCa.payload validCrl verifiedResources
-            pure $! makeSplShortcut childKey validSpl spl.content
-
         AspaRO aspa -> validLeaf $ do
             validAspa <- validateAspa validationRFC now aspa fullCa.payload validCrl verifiedResources
             pure $! makeAspaShortcut childKey validAspa aspa.content
@@ -1522,7 +1513,6 @@ collectPayloads
                 validateCa appContext childTopDownContext (CaShort caShortcut)
 
             RoaChild r _    -> recheckLeaf r (validateRoaPrefixes verifiedResources r.roaPayload)
-            SplChild s _    -> recheckLeaf s (validateSplAsn verifiedResources s.splPayload)
             AspaChild a _   -> recheckLeaf a (pure ())
             BgpSecChild b _ -> recheckLeaf b (validateBgpSecAsns verifiedResources b.bgpSec.bgpSecAsns)
             GbrChild g _    -> recheckLeaf g (pure ())

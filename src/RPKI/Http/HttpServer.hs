@@ -83,7 +83,6 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         vrpsJsonUnique = getVRPsUnique appContext,
 
         gbrs  = getGbrs_ appContext,
-        splJson = getSpls_ appContext,
         aspas = getAspas_ appContext,
         bgpCerts = getBgps_ appContext,
         bgpCertsFiltered = getBGPCertsFiltered_ appContext,
@@ -272,16 +271,6 @@ getAspas_ appContext version =
   where
     toDtos = map aspaToDto . maybe [] Set.toList
 
-
-getSpls_ :: (MonadIO m, MonadError ServerError m) => 
-           AppContext -> Maybe Text -> m [SplDto]
-getSpls_ appContext version =
-    getValuesByVersion appContext version  
-        (\_ -> pure Nothing) DB.getSpls (pure . toDtos)
-  where
-    toDtos spls = 
-        map (\(SplN asn prefix) -> SplDto {..}) $ 
-            maybe [] Set.toList spls
 
 getBgps_ :: (MonadIO m, MonadError ServerError m) => 
            AppContext -> Maybe Text -> m [BgpCertDto]

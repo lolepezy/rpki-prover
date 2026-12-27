@@ -331,9 +331,6 @@ type MftObject = CMSBasedObject Manifest
 -- https://datatracker.ietf.org/doc/rfc6482
 type RoaObject = CMSBasedObject VrpsPerAs
 
--- https://datatracker.ietf.org/doc/draft-ietf-sidrops-rpki-prefixlist
-type SplObject = CMSBasedObject SplPayload
-
 -- https://datatracker.ietf.org/doc/rfc6493
 type GbrObject = CMSBasedObject Gbr
 
@@ -343,11 +340,10 @@ type RscObject = CMSBasedObject Rsc
 -- https://datatracker.ietf.org/doc/draft-ietf-sidrops-aspa-profile/
 type AspaObject = CMSBasedObject Aspa
 
-data RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl = 
+data RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl = 
                   CerRO ca 
                 | MftRO mft
                 | RoaRO roa
-                | SplRO spl
                 | GbrRO gbr
                 | RscRO rsc
                 | AspaRO aspa
@@ -363,7 +359,6 @@ type ParsedRpkiObject = RpkiObjectTemplate
         CaCerObject 
         MftObject 
         RoaObject 
-        SplObject 
         GbrObject 
         RscObject 
         AspaObject 
@@ -372,7 +367,6 @@ type ParsedRpkiObject = RpkiObjectTemplate
 
 type WellStructuredMft  = WellStructuredCms Manifest
 type WellStructuredRoa  = WellStructuredCms VrpsPerAs
-type WellStructuredSpl  = WellStructuredCms SplPayload
 type WellStructuredGbr  = WellStructuredCms Gbr
 type WellStructuredRsc  = WellStructuredCms Rsc
 type WellStructuredAspa = WellStructuredCms Aspa
@@ -389,7 +383,6 @@ type WellStructuredRpkiObject = RpkiObjectTemplate
         WellStructuredCaCert 
         WellStructuredMft
         WellStructuredRoa
-        WellStructuredSpl
         WellStructuredGbr
         WellStructuredRsc  
         WellStructuredAspa
@@ -401,19 +394,17 @@ foldRpkiObject ::
     (ca -> r) ->
     (mft -> r) ->
     (roa -> r) ->
-    (spl -> r) ->
     (gbr -> r) ->
     (rsc -> r) ->
     (aspa -> r) ->
     (bgpSec -> r) ->
     (crl -> r) ->
-    RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl ->
+    RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl ->
     r
-foldRpkiObject onCer onMft onRoa onSpl onGbr onRsc onAspa onBgp onCrl = \case
+foldRpkiObject onCer onMft onRoa onGbr onRsc onAspa onBgp onCrl = \case
     CerRO c  -> onCer c
     MftRO c  -> onMft c
     RoaRO c  -> onRoa c
-    SplRO c  -> onSpl c
     GbrRO c  -> onGbr c
     RscRO c  -> onRsc c
     AspaRO c -> onAspa c
@@ -421,7 +412,7 @@ foldRpkiObject onCer onMft onRoa onSpl onGbr onRsc onAspa onBgp onCrl = \case
     CrlRO c  -> onCrl c
 
 
-data RpkiObjectType = CER | MFT | CRL | ROA | ASPA | GBR | SPL | BGPSec | RSC
+data RpkiObjectType = CER | MFT | CRL | ROA | ASPA | GBR | BGPSec | RSC
     deriving (Show, Read, Eq, Ord, Enum, Bounded, Generic)    
     deriving anyclass (TheBinary, NFData)
 
@@ -555,24 +546,24 @@ instance OfCertType BgpCerObject 'BGPCert
 
 -- Ehm, it looks pretty terrible, but it works.
 
-instance {-# OVERLAPPING #-} (WithAKI ca, WithAKI mft, WithAKI roa, WithAKI spl, WithAKI gbr, 
+instance {-# OVERLAPPING #-} (WithAKI ca, WithAKI mft, WithAKI roa, WithAKI gbr, 
           WithAKI rsc, WithAKI aspa, WithAKI bgpSec, WithAKI crl) => 
-    WithAKI (RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl) where
-    getAKI = foldRpkiObject getAKI getAKI getAKI getAKI getAKI getAKI getAKI getAKI getAKI
+    WithAKI (RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl) where
+    getAKI = foldRpkiObject getAKI getAKI getAKI getAKI getAKI getAKI getAKI getAKI
 
-instance {-# OVERLAPPING #-} (WithPubKey ca, WithPubKey mft, WithPubKey roa, WithPubKey spl, WithPubKey gbr, 
+instance {-# OVERLAPPING #-} (WithPubKey ca, WithPubKey mft, WithPubKey roa, WithPubKey gbr, 
           WithPubKey rsc, WithPubKey aspa, WithPubKey bgpSec, WithPubKey crl) => 
-    WithPubKey (RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl) where
-    getPubKey = foldRpkiObject getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey
+    WithPubKey (RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl) where
+    getPubKey = foldRpkiObject getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey getPubKey
 
-instance {-# OVERLAPPING #-} (WithHash ca, WithHash mft, WithHash roa, WithHash spl, WithHash gbr, 
+instance {-# OVERLAPPING #-} (WithHash ca, WithHash mft, WithHash roa, WithHash gbr, 
           WithHash rsc, WithHash aspa, WithHash bgpSec, WithHash crl) => 
-    WithHash (RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl) where
-    getHash = foldRpkiObject getHash getHash getHash getHash getHash getHash getHash getHash getHash
+    WithHash (RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl) where
+    getHash = foldRpkiObject getHash getHash getHash getHash getHash getHash getHash getHash
 
-instance WithRpkiObjectType (RpkiObjectTemplate ca mft roa spl gbr rsc aspa bgpSec crl) where
+instance WithRpkiObjectType (RpkiObjectTemplate ca mft roa gbr rsc aspa bgpSec crl) where
     getRpkiObjectType = foldRpkiObject 
-                         (const CER) (const MFT) (const ROA) (const SPL) (const GBR) 
+                         (const CER) (const MFT) (const ROA) (const GBR) 
                          (const RSC) (const ASPA) (const BGPSec) (const CRL)
 
 
@@ -656,15 +647,6 @@ instance Semigroup VrpsPerAs where
     VrpsPerAs asn1 v41 v61 <> VrpsPerAs _ v42 v62 =
         VrpsPerAs asn1 (v41 <> v42) (v61 <> v62)
 
-
--- Signed Prefix List normalised payload
-data SplN = SplN ASN IpPrefix
-    deriving stock (Show, Eq, Ord, Generic)
-    deriving anyclass (TheBinary, NFData)
-
-data SplPayload = SplPayload ASN [IpPrefix]     
-    deriving stock (Show, Eq, Ord, Generic)
-    deriving anyclass (TheBinary)
 
 data MftPair = MftPair {
         fileName :: Text,
@@ -996,7 +978,6 @@ data TA = TA {
 
 data Payloads = Payloads {
         roas     :: Roas,
-        spls     :: Set.Set SplN,
         aspas    :: Set.Set Aspa,
         gbrs     :: Set.Set (T2 Hash Gbr),
         bgpCerts :: Set.Set BGPSecPayload  

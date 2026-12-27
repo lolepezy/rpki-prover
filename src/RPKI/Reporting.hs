@@ -140,9 +140,6 @@ data ValidationError =  SPKIMismatch SPKI SPKI |
                         BGPCertIPv6Present | 
                         BGPCertBrokenASNs  | 
                         BGPCertTooManyASNs Integer Integer | 
-                        -- SPL
-                        SplAsnNotInResourceSet ASN [AsResource] | 
-                        SplNotIpResources [IpPrefix] |
                         -- Self-contained structural validations (checked in prevalidate)
                         InvalidCMSVersion Int |
                         InvalidSignerInfoVersion Int |
@@ -493,7 +490,6 @@ data ValidationMetric = ValidationMetric {
         uniqueVrpNumber :: Count,        
         validCertNumber :: Count,
         validRoaNumber  :: Count,        
-        validSplNumber  :: Count,        
         validMftNumber  :: Count,
         validCrlNumber  :: Count,
         validGbrNumber  :: Count,
