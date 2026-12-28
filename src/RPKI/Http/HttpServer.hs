@@ -17,7 +17,9 @@ import           Servant.Server.StaticFiles
 import           Servant hiding (contentType, URI)
 import           Servant.Swagger.UI
 
+import           Network.Wai.Header          (parseQValueList)
 import           Network.Wai.Middleware.Gzip (gzip, defaultGzipSettings)
+import           Text.Blaze.Html5        (Html)
 
 import           Data.Maybe                       (maybeToList, fromMaybe, catMaybes)
 import qualified Data.Set                         as Set
@@ -27,6 +29,7 @@ import qualified Data.Map.Monoidal.Strict         as MonoidalMap
 import qualified Data.List.NonEmpty               as NonEmpty
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Text
+import           Data.Text.Encoding               (encodeUtf8)
 import           Data.Tuple.Strict
 import           Data.String.Interpolate.IsString
 
@@ -66,7 +69,7 @@ httpServer :: AppContext -> Application
 httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         api     = apiServer,
         metrics = convert <$> textualMetrics,
-        ui      = uiServer appContext,
+        ui      = getUiPage appContext,
         staticContent = serveDirectoryEmbedded $(makeRelativeToProject "static" >>= embedRecursiveDir),
         swagger = swaggerSchemaUIServer swaggerDoc
     }
@@ -109,45 +112,61 @@ httpServer appContext = gzip defaultGzipSettings $ genericServe HttpApi {
         validityBulk = getBulkPrefixValidity appContext
     }
 
-    uiServer AppContext {..} = do
-        db <- liftIO $ readTVarIO database
-        version <- liftIO $ roTx db $ \tx -> DB.getLatestVersion tx 
-        case version of 
-            Nothing                      -> throwError err404 { errBody = "No finished validations yet." }
-            Just latestValidationVersion -> do                      
-                liftIO $ roTx db $ \tx -> do                    
-                    (commonValidations, commonMetrics, perTaOutcomes) <- 
-                        DB.getValidationOutcomes tx latestValidationVersion
 
-                    let metricsDto = toMetricsDto commonMetrics (fmap snd perTaOutcomes)
+-- | The page is generated when it's requested and kept gzipped for 'uiPageExpiration'.
+getUiPage :: (MonadIO m, MonadError ServerError m)
+          => AppContext 
+          -> Maybe Text 
+          -> m (Headers '[Header "Content-Encoding" Text] HtmlBody)
+getUiPage appContext@AppContext {..} acceptEncoding =
+    liftIO (cachedUiPage appState uiPageExpiration generate) >>= \case
+        Nothing      -> throwError err404 { errBody = "No finished validations yet." }
+        Just gzipped -> pure $! htmlResponse acceptsGzip gzipped
+  where
+    generate = do
+        version <- roTxT database DB.getLatestVersion
+        forM version $ \v -> do
+            html <- generateUiPage appContext v
+            pure $! gzipHtml html
 
-                    resolvedValidations <- traverse (mapM (resolveOriginalDto tx) . toVDtos . fst) perTaOutcomes
-                    resolvedCommons     <- mapM (resolveOriginalDto tx) $ toVDtos commonValidations                    
+    -- The same rule the gzip middleware uses
+    acceptsGzip = or [ encoding == "gzip" && maybe False (/= 0) quality
+                     | (encoding, quality) <- maybe [] (parseQValueList . encodeUtf8) acceptEncoding ]
 
-                    
-                    allFetcheables      <- do 
-                            fetcheables <- readTVarIO $ appState ^. #fetcheables
-                            pure $ mconcat $ map (uncurry Set.insert) $ MonoidalMap.toList $ unFetcheables fetcheables
-                            
-                    fetchesDtos         <- toRepositoryDtos appContext =<< DB.getRepositories tx (`Set.member` allFetcheables)
 
-                    -- Erik fetches are keyed by FQDN, so they are matched to the 
-                    -- FQDNs of the publication points we are still interested in.
-                    let fetcheableFqdns = Set.fromList 
-                            [ fqdn | u <- Set.toList allFetcheables, Just fqdn <- [getFQDN u] ]
-                    erikFetchesDtos     <- toErikRepositoryDtos appContext 
-                                                =<< DB.getErikRepositories tx (`Set.member` fetcheableFqdns)
+generateUiPage :: AppContext -> WorldVersion -> IO Html
+generateUiPage appContext@AppContext {..} version = 
+    roTxT database $ \tx -> do                    
+        (commonValidations, commonMetrics, perTaOutcomes) <- DB.getValidationOutcomes tx version
 
-                    systemInfo          <- readTVarIO $ appContext ^. #appState . #system
+        let metricsDto = toMetricsDto commonMetrics (fmap snd perTaOutcomes)
 
-                    pure $ mainPage
-                            latestValidationVersion
-                            systemInfo
-                            resolvedValidations
-                            resolvedCommons
-                            fetchesDtos
-                            erikFetchesDtos
-                            metricsDto
+        resolvedValidations <- traverse (mapM (resolveOriginalDto tx) . toVDtos . fst) perTaOutcomes
+        resolvedCommons     <- mapM (resolveOriginalDto tx) $ toVDtos commonValidations                    
+
+        allFetcheables      <- do 
+                fetcheables <- readTVarIO $ appState ^. #fetcheables
+                pure $ mconcat $ map (uncurry Set.insert) $ MonoidalMap.toList $ unFetcheables fetcheables
+                
+        fetchesDtos         <- toRepositoryDtos appContext =<< DB.getRepositories tx (`Set.member` allFetcheables)
+
+        -- Erik fetches are keyed by FQDN, so they are matched to the 
+        -- FQDNs of the publication points we are still interested in.
+        let fetcheableFqdns = Set.fromList 
+                [ fqdn | u <- Set.toList allFetcheables, Just fqdn <- [getFQDN u] ]
+        erikFetchesDtos     <- toErikRepositoryDtos appContext 
+                                    =<< DB.getErikRepositories tx (`Set.member` fetcheableFqdns)
+
+        systemInfo          <- readTVarIO $ appState ^. #system
+
+        pure $ mainPage
+                version
+                systemInfo
+                resolvedValidations
+                resolvedCommons
+                fetchesDtos
+                erikFetchesDtos
+                metricsDto
 
 
 getVRPValidated :: (MonadIO m, MonadError ServerError m)

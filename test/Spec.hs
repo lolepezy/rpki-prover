@@ -6,6 +6,7 @@ import RPKI.Store.DatabaseSpec
 import RPKI.RRDP.UpdateSpec
 import RPKI.Fetch.HttpSpec
 import RPKI.Http.DtoSpec
+import RPKI.Http.UiPageSpec
 import RPKI.Fetch.DirectoryTraverseSpec
 import RPKI.Resources.ResourcesSpec
 import RPKI.Resources.ValiditySpec
@@ -49,6 +50,7 @@ main = defaultMain $ testGroup "All tests" [
         rtrTlsGroup,
         httpSpec,
         httpDtoGroup,
+        uiPageGroup,
         directoryTraverseSpec,
         slurmGroup,
         listenSpec,

@@ -5,6 +5,7 @@ module RPKI.Http.Types where
 
 import           Control.Lens hiding ((.=))
 
+import qualified Codec.Compression.GZip      as GZip
 import qualified Data.ByteString             as BS
 import qualified Data.ByteString.Lazy        as LBS
 import qualified Data.ByteString.Builder     as BB
@@ -25,8 +26,10 @@ import           Data.Map.Strict             (Map)
 import qualified Data.Map.Strict             as Map
 
 import           Servant.API
-import           Data.Swagger hiding (url)
-import           Network.HTTP.Media ((//))
+import           Data.Swagger hiding (url, Header)
+import           Network.HTTP.Media ((//), (/:))
+import           Text.Blaze.Html.Renderer.Utf8 (renderHtml)
+import           Text.Blaze.Html5            (Html)
 
 import           Data.ASN1.OID
 
@@ -464,9 +467,35 @@ data ValidityDto = ValidityDto {
 
 data ManualCVS = ManualCVS
 data ObjectBlob = ObjectBlob
+data HtmlPage = HtmlPage
 
 newtype RawCSV = RawCSV { unRawCSV :: LBS.ByteString }
     deriving stock (Eq, Show, Generic)
+
+-- | Rendered HTML page compressed with gzip.
+newtype GzippedHtml = GzippedHtml BS.ByteString
+    deriving stock (Eq, Show, Generic)
+
+gzipHtml :: Html -> GzippedHtml
+gzipHtml = GzippedHtml . LBS.toStrict . GZip.compress . renderHtml
+
+-- | Body of an HTML response as it is sent, compressed or not, 
+-- use 'htmlResponse' to have the matching Content-Encoding.
+newtype HtmlBody = HtmlBody { unHtmlBody :: LBS.ByteString }
+    deriving stock (Eq, Show, Generic)
+
+htmlResponse :: Bool -> GzippedHtml -> Headers '[Header "Content-Encoding" Text] HtmlBody
+htmlResponse acceptsGzip (GzippedHtml gzipped)
+    | acceptsGzip = addHeader "gzip" $ HtmlBody page
+    | otherwise   = noHeader $ HtmlBody $ GZip.decompress page
+  where
+    page = LBS.fromStrict gzipped
+
+instance Accept HtmlPage where
+    contentType _ = "text" // "html" /: ("charset", "utf-8")
+
+instance MimeRender HtmlPage HtmlBody where
+    mimeRender _ = unHtmlBody
 
 instance Accept ManualCVS where
     contentType _ = "text" // "csv"
