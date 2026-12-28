@@ -129,7 +129,6 @@ common shared
     , prometheus-metrics-ghc
     , quickcheck-instances
     , servant
-    , servant-blaze
     , servant-server
     , servant-swagger
     , servant-swagger-ui
@@ -163,6 +162,7 @@ common shared
     , wai-extra
     , warp
     , xeno
+    , zlib
 
 library
   import:          shared
@@ -340,6 +340,7 @@ test-suite rpki-prover-test
       RPKI.Fetch.HttpSpec
       RPKI.FetchSpec
       RPKI.Http.DtoSpec
+      RPKI.Http.UiPageSpec
       RPKI.ListenSpec
       RPKI.LoggingSpec
       RPKI.Metrics.ProcessSpec
