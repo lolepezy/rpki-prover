@@ -9,10 +9,8 @@ import           Data.String.Interpolate.IsString
 
 import           Servant.API
 import           Servant.API.Generic
-import           Servant.HTML.Blaze (HTML)
-import           Text.Blaze.Html5 (Html)
 
-import           Data.Swagger hiding (prefix)
+import           Data.Swagger hiding (prefix, Header)
 import           Servant
 import           Servant.Swagger
 import           Servant.Swagger.UI
@@ -125,7 +123,8 @@ data HttpApi route = HttpApi {
         api           :: route :- "api" :> ToServant API AsApi,
         metrics       :: route :- "metrics" :> Get '[PlainText] Text,
         staticContent :: route :- "static" :> Raw,
-        ui            :: route :- Get '[HTML] Html,
+        ui            :: route :- Header "Accept-Encoding" Text 
+                               :> Get '[HtmlPage] (Headers '[Header "Content-Encoding" Text] HtmlBody),
         swagger       :: route :- SwaggerSchemaUI "swagger-ui" "swagger.json"
     }
     deriving (Generic)
