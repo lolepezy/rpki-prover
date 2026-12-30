@@ -734,7 +734,7 @@ shouldKeepTheTreeForCcr =
         let withCcr = appContext' & #config . #withCcr .~ True
         kept withCcr >>= HU.assertEqual "The manifest of the shortcut with the CA certificate that is valid now"
             (Just CcrTaState {
-                trustAnchor = Nothing,
+                taCertSki   = Nothing,
                 manifests   = [ ManifestInstance {
                         hash           = ccrManifest.hash,
                         size           = ccrManifest.size,
@@ -749,7 +749,7 @@ shouldKeepTheTreeForCcr =
         -- A shortcut that doesn't have what a CCR needs
         saveShortcut appContext' aki (shortcut & #ccrManifest .~ Nothing)
         kept withCcr >>= HU.assertEqual "The manifest is accepted, but it can't be in a CCR"
-            (Just CcrTaState { trustAnchor = Nothing, manifests = [] }, 1)
+            (Just CcrTaState { taCertSki = Nothing, manifests = [] }, 1)
 
 
 -- | Shortcuts are only used by incremental validation

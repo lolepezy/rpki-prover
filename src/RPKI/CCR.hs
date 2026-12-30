@@ -71,11 +71,11 @@ data ManifestInstance = ManifestInstance {
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary, NFData)
 
--- | The part of a CCR that comes from one TA's tree: its TA certificate, if 
+-- | The part of a CCR that comes from one TA's tree: the SKI of its TA certificate, if
 -- it's valid, and the manifests under it.
 data CcrTaState = CcrTaState {
-        trustAnchor :: Maybe SKI,
-        manifests   :: [ManifestInstance]
+        taCertSki :: Maybe SKI,
+        manifests :: [ManifestInstance]
     }
     deriving stock (Show, Eq, Ord, Generic)
     deriving anyclass (TheBinary, NFData)

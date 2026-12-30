@@ -62,7 +62,7 @@ data PayloadBuilder = PayloadBuilder {
 -- payloads. Nothing is kept here unless a CCR is made (`--with-ccr`).
 data CcrBuilder = CcrBuilder {
         -- | The key of the TA certificate, if the certificate is valid
-        trustAnchor      :: IORef (Maybe SKI),
+        taCertSki        :: IORef (Maybe SKI),
         -- | The accepted manifests, i.e. the ones that the payloads come 
         -- from, without their subordinates
         manifests        :: IORef [ManifestInstance],
@@ -353,7 +353,7 @@ acceptCaCert appContext topDownContext issuer ski =
 acceptTrustAnchor :: MonadIO m => AppContext -> TopDownContext -> SKI -> m ()
 acceptTrustAnchor appContext topDownContext ski =
     when appContext.config.withCcr $ 
-        liftIO $ writeIORef topDownContext.payloadBuilder.ccr.trustAnchor (Just ski)
+        liftIO $ writeIORef topDownContext.payloadBuilder.ccr.taCertSki (Just ski)
 
 -- | What the validation of the TA gives for a CCR, `Nothing` if no CCR is made, 
 -- and how many of the accepted manifests couldn't go there. When the payloads
@@ -363,7 +363,7 @@ ccrTaState :: AppContext -> TopDownContext -> Bool -> IO (Maybe CcrTaState, Int)
 ccrTaState appContext topDownContext withManifests 
     | not appContext.config.withCcr = pure (Nothing, 0)
     | otherwise = do
-        trustAnchor <- readIORef builder.trustAnchor
+        taCertSki   <- readIORef builder.taCertSki
         manifests   <- readIORef builder.manifests
         validCas    <- readIORef builder.validCaCerts
         skipped     <- readIORef builder.skippedManifests
@@ -371,7 +371,7 @@ ccrTaState appContext topDownContext withManifests
         -- own list alive until the results of all TAs are saved.
         manifests' <- evaluate $ force $ 
                         if withManifests then withSubordinates validCas manifests else []
-        pure (Just CcrTaState { trustAnchor = trustAnchor, manifests = manifests' }, skipped)
+        pure (Just CcrTaState { taCertSki = taCertSki, manifests = manifests' }, skipped)
   where
     builder = topDownContext.payloadBuilder.ccr
 

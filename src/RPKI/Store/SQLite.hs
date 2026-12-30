@@ -510,6 +510,9 @@ initSchema conn = forM_ schemaDDL (Raw.execute_ conn)
 dropSchema :: Connection -> IO ()
 dropSchema conn = forM_ dropDDL (Raw.execute_ conn)
 
+-- NOTE: Generally BLOBs should be the last columns in a table, 
+-- so that other fields go before them and don't end up in the 
+-- overflow pages which can hit performance.
 schemaDDL :: [Query]
 schemaDDL =
     [ [sql|
@@ -517,13 +520,10 @@ schemaDDL =
             object_key    INTEGER PRIMARY KEY,
             hash          BLOB    NOT NULL UNIQUE,
             type          TEXT    NOT NULL,
-            -- Size of the object's DER, NULL when it wasn't known when saving it.
-            -- It is before the blobs on purpose: a column after a blob that spills 
-            -- onto overflow pages can cost reading those pages.
-            size          INTEGER,
+            derSize       INTEGER,
+            world_version INTEGER NOT NULL,
             data          BLOB,
             original      BLOB,
-            world_version INTEGER NOT NULL,
             CHECK (data IS NOT NULL OR original IS NOT NULL)
         )
       |]
@@ -602,8 +602,8 @@ schemaDDL =
         CREATE TABLE IF NOT EXISTS trust_anchors (
             ta_name     TEXT    NOT NULL PRIMARY KEY,
             ta_cert_key INTEGER REFERENCES objects(object_key),
-            data        BLOB    NOT NULL,
             active      INTEGER NOT NULL DEFAULT 1,
+            data        BLOB    NOT NULL,
             validations BLOB
         )
       |]

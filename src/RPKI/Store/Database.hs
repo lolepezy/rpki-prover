@@ -164,7 +164,7 @@ rwTxT tdb f = liftIO $ do
 
 -- Increment whenever any serialised type changes incompatibly.
 currentDatabaseVersion :: Integer
-currentDatabaseVersion = 71
+currentDatabaseVersion = 72
 
 databaseVersionKey, validatedByVersionKey :: Text
 databaseVersionKey    = "database-version"
@@ -443,7 +443,7 @@ insertPreparedObject (Tx conn) PreparedObject {..} wv = liftIO $ do
 
         ([], _) -> do
             [Only objectKey] <- query conn
-                [sql|INSERT INTO objects(hash, type, size, data, original, world_version)
+                [sql|INSERT INTO objects(hash, type, derSize, data, original, world_version)
                      VALUES (?, ?, ?, ?, ?, ?) RETURNING object_key|]
                 (hash, typ, unSize <$> size, payload, original, wv)
 
@@ -843,7 +843,7 @@ deleteMftShortcut (Tx conn) aki = liftIO $ do
 -- it wasn't known when the object was saved, or if the object isn't there.
 getObjectSize :: MonadIO m => Tx mode -> ObjectKey -> m (Maybe Size)
 getObjectSize (Tx conn) key = liftIO $ do
-    rows <- query conn "SELECT size FROM objects WHERE object_key = ?" (Only key)
+    rows <- query conn "SELECT derSize FROM objects WHERE object_key = ?" (Only key)
     pure $! case rows of
         [Only size] -> Size <$> size
         _           -> Nothing

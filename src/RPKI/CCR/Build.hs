@@ -114,7 +114,7 @@ buildCcr AppContext {..} version RtrPayloads {..} = do
                     -- the encoder sorts and de-duplicates anyway
                     vrps         = allTAs vrps,
                     aspas        = Set.toList aspas,
-                    trustAnchors = mapMaybe (^. #trustAnchor) taStates,
+                    trustAnchors = mapMaybe (^. #taCertSki) taStates,
                     routerKeys   = Set.toList bgpSec
                 }
             Right <$> writeCcr producedAt (encodeCcr ccr)
