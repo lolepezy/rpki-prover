@@ -138,8 +138,6 @@ data TopDownResult = TopDownResult {
         -- | CAs that nothing had been fetched for, with publication points
         -- that hadn't been tried yet
         pendingCas             :: Sum Int,
-        -- | The manifests and the TA certificate of the TA for a CCR, 
-        -- `Nothing` when no CCR is made
         ccr                    :: Maybe CcrTaState
     }
     deriving stock (Show, Eq, Ord, Generic)    
