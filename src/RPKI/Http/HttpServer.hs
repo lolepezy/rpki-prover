@@ -40,6 +40,7 @@ import           Data.Tuple.Strict
 import           Data.String.Interpolate.IsString
 
 import           Text.Read                        (readMaybe)
+import           Text.Blaze.Html5                 (Html)
 
 import           RPKI.AppContext
 import           RPKI.AppTypes
