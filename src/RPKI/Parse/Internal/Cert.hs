@@ -19,6 +19,7 @@ import           Data.X509
 import           RPKI.AppMonad
 import           RPKI.Reporting
 import           RPKI.Domain
+import           RPKI.OID
 import           RPKI.Resources.Resources
 import qualified RPKI.Util                  as U
 

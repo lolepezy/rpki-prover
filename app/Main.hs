@@ -759,6 +759,7 @@ data CLIOptions = CLIOptions {
         showHiddenConfig         :: Bool,
         withValidityApi          :: Bool,
         withGhcMetrics           :: Bool,
+        withCcr                  :: Bool,
         printConfig              :: Bool
     }
     deriving stock (Show, Generic)
@@ -1078,6 +1079,10 @@ cliOptionsParser = CLIOptions
             <> help ("Register GHC runtime system metrics (memory, GC, etc.) in Prometheus "
                   <> "(default: false)."))
     <*> switch
+            (  long "with-ccr"
+            <> help ("Produce an RPKI Canonical Cache Representation (CCR, draft-ietf-sidrops-rpki-ccr) "
+                  <> "after every validation and serve it at /api/ccr and /api/ccr.gz (default: false)."))
+    <*> switch
             (  long "print-config"
             <> help "Print the effective configuration derived from CLI options and exit.")
   where
@@ -1164,6 +1169,7 @@ applyCliToConfig baseConfig CLIOptions{..} apiSecured =
         & #localExceptions .~ apiSecured localExceptions
         & #withValidityApi .~ withValidityApi
         & #withGhcMetrics .~ withGhcMetrics
+        & #withCcr .~ withCcr
         & maybeSet #metricsPrefix (convert <$> metricsPrefix)
         & maybeSet (#systemConfig . #rsyncWorkerLimits . #memoryMb) maxRsyncFetchMemory
         & maybeSet (#systemConfig . #rrdpWorkerLimits . #memoryMb) maxRrdpFetchMemory

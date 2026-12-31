@@ -1,4 +1,5 @@
 module RPKI.Parse.Parse (
+    module RPKI.OID,
     module RPKI.Parse.Internal.Common,
     module RPKI.Parse.Internal.Cert,
     module RPKI.Parse.Internal.CRL,
@@ -31,6 +32,7 @@ import           Data.Maybe
 
 import           RPKI.AppMonad
 import           RPKI.Domain
+import           RPKI.OID
 import           RPKI.Parse.Internal.Cert
 import           RPKI.Parse.Internal.Common
 import           RPKI.Parse.Internal.CRL

@@ -17,6 +17,7 @@ import           Data.X509
 
 import           RPKI.AppMonad
 import           RPKI.Domain
+import           RPKI.OID
 import           RPKI.Time
 import           RPKI.Parse.Internal.Common
 import qualified RPKI.Util                  as U

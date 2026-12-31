@@ -510,6 +510,9 @@ initSchema conn = forM_ schemaDDL (Raw.execute_ conn)
 dropSchema :: Connection -> IO ()
 dropSchema conn = forM_ dropDDL (Raw.execute_ conn)
 
+-- NOTE: Generally BLOBs should be the last columns in a table, 
+-- so that other fields go before them and don't end up in the 
+-- overflow pages which can hit performance.
 schemaDDL :: [Query]
 schemaDDL =
     [ [sql|
@@ -517,9 +520,10 @@ schemaDDL =
             object_key    INTEGER PRIMARY KEY,
             hash          BLOB    NOT NULL UNIQUE,
             type          TEXT    NOT NULL,
+            derSize       INTEGER,
+            world_version INTEGER NOT NULL,
             data          BLOB,
             original      BLOB,
-            world_version INTEGER NOT NULL,
             CHECK (data IS NOT NULL OR original IS NOT NULL)
         )
       |]
@@ -598,8 +602,8 @@ schemaDDL =
         CREATE TABLE IF NOT EXISTS trust_anchors (
             ta_name     TEXT    NOT NULL PRIMARY KEY,
             ta_cert_key INTEGER REFERENCES objects(object_key),
-            data        BLOB    NOT NULL,
             active      INTEGER NOT NULL DEFAULT 1,
+            data        BLOB    NOT NULL,
             validations BLOB
         )
       |]
@@ -613,17 +617,18 @@ schemaDDL =
         )
       |]
     , [sql|
-            CREATE TABLE IF NOT EXISTS validation_outcomes (
-                    ta_name     TEXT,
-                    version     INTEGER NOT NULL,
-                    validations BLOB,
-                    metrics     BLOB,
-                    roas        BLOB,
-                    aspa        BLOB,
-                    bgps        BLOB,
-                    gbrs        BLOB,
-                    PRIMARY KEY (ta_name, version)
-            )
+        CREATE TABLE IF NOT EXISTS validation_outcomes (
+                ta_name     TEXT,
+                version     INTEGER NOT NULL,
+                validations BLOB,
+                metrics     BLOB,
+                roas        BLOB,
+                aspa        BLOB,
+                bgps        BLOB,
+                gbrs        BLOB,
+                ccr         BLOB,
+                PRIMARY KEY (ta_name, version)
+        )
         |]
     , "CREATE UNIQUE INDEX IF NOT EXISTS idx_validation_outcomes_common ON validation_outcomes(version) WHERE ta_name IS NULL"
     , "CREATE TABLE IF NOT EXISTS slurm       (key INTEGER PRIMARY KEY, value BLOB NOT NULL)"

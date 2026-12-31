@@ -128,7 +128,8 @@ loadObjectsFromFS AppContext{..} worldVersion loadMark restoreUrl rootPath = do
                                 (_, lifecycle) <- parseAndPrevalidate type_ hashedBlob rpkiURL
                                 -- Encode/compress the object here, on a worker, so
                                 -- the single-threaded DB-writer only has to do the INSERT.
-                                pure $! SaveObject rpkiURL lifecycle (DB.prepareLifecycle lifecycle)
+                                pure $! SaveObject rpkiURL lifecycle $ 
+                                    DB.prepareLifecycle lifecycle (Just $ Size $ fromIntegral $ BS.length blob)
                     Nothing ->
                         pure $! UknownObjectType rpkiURL filePath
 
