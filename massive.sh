@@ -8,7 +8,7 @@ for I in {1..20}; do
     RPKI_ROOT=${HOME}/tmp/rpki-${I}
     mkdir -p ${RPKI_ROOT}
     # ./mkdirs.sh ${RPKI_ROOT}
-    HTTP_PORT=$((19999 + $I))
+    HTTP_PORT=$((19999 + I))
     # echo $HTTP_PORT
     CMD="${COMMAND} --rpki-root-directory ${RPKI_ROOT} --http-api-port ${HTTP_PORT}"
     # Make them a little not syncronous
